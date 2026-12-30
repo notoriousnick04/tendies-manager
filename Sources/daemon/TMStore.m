@@ -9,7 +9,7 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.16";
+NSString *const TMDaemonVersion = @"1.4.17";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -38,6 +38,10 @@ static const unsigned long long kMaxTendiesFileBytes = 1024ULL * 1024ULL * 1024U
 static BOOL TMIsDirectory(NSString *path) {
     BOOL isDir = NO;
     return [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] && isDir;
+}
+
+static long long TMMsSince(NSTimeInterval start) {
+    return (long long)(([NSDate timeIntervalSinceReferenceDate] - start) * 1000.0);
 }
 
 static BOOL TMPathInside(NSString *path, NSString *root) {
@@ -1158,7 +1162,13 @@ static NSData *TMDefaultGalleryOptionsData(NSString *displayName) {
     }
 
     if (oldClasses.count > 0 || targetClass.length > 0) {
-        NSArray<NSString *> *afterPaths = [fm subpathsAtPath:folder] ?: @[];
+        // Every rename above replaces the same screen-class tokens in a path
+        // component, so the post-rename path list derives from relPaths without
+        // a second full directory walk.
+        NSMutableArray<NSString *> *afterPaths = [NSMutableArray arrayWithCapacity:relPaths.count];
+        for (NSString *rel in relPaths) {
+            [afterPaths addObject:TMObjectReplacingScreenClasses(rel, oldClasses, targetClass)];
+        }
         for (NSString *rel in afterPaths) {
             NSString *full = [folder stringByAppendingPathComponent:rel];
             if (TMIsDirectory(full) || !TMPlistCandidate(full)) continue;
@@ -2385,35 +2395,33 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
 - (BOOL)copyTree:(NSString *)source to:(NSString *)destination uid:(uid_t)uid gid:(gid_t)gid error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:error]) {
+    NSString *parent = destination.stringByDeletingLastPathComponent;
+    if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:error]) {
+        return NO;
+    }
+    if (![fm copyItemAtPath:source toPath:destination error:error]) {
         return NO;
     }
     chmod(destination.fileSystemRepresentation, 0755);
     chown(destination.fileSystemRepresentation, uid, gid);
 
-    NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:source];
+    NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:destination];
     for (NSString *rel in enumerator) {
-        NSString *src = [source stringByAppendingPathComponent:rel];
-        NSString *dst = [destination stringByAppendingPathComponent:rel];
-        NSDictionary *attrs = [fm attributesOfItemAtPath:src error:nil];
-        NSString *type = attrs[NSFileType];
-        if ([type isEqualToString:NSFileTypeSymbolicLink]) {
+        NSString *full = [destination stringByAppendingPathComponent:rel];
+        struct stat st;
+        if (lstat(full.fileSystemRepresentation, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            [fm removeItemAtPath:full error:nil];
             [enumerator skipDescendants];
             continue;
         }
-        if ([type isEqualToString:NSFileTypeDirectory]) {
-            if (![fm createDirectoryAtPath:dst withIntermediateDirectories:YES attributes:nil error:error]) return NO;
-            chmod(dst.fileSystemRepresentation, 0755);
-            chown(dst.fileSystemRepresentation, uid, gid);
-        } else if ([type isEqualToString:NSFileTypeRegular]) {
-            NSString *parent = dst.stringByDeletingLastPathComponent;
-            if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:error]) return NO;
-            if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
-            if (![fm copyItemAtPath:src toPath:dst error:error]) return NO;
-            NSNumber *posix = attrs[NSFilePosixPermissions];
-            mode_t mode = (posix.unsignedIntValue & 0111) ? 0755 : 0644;
-            chmod(dst.fileSystemRepresentation, mode);
-            chown(dst.fileSystemRepresentation, uid, gid);
+        if (S_ISDIR(st.st_mode)) {
+            chmod(full.fileSystemRepresentation, 0755);
+            chown(full.fileSystemRepresentation, uid, gid);
+        } else if (S_ISREG(st.st_mode)) {
+            mode_t mode = (st.st_mode & 0111) ? 0755 : 0644;
+            chmod(full.fileSystemRepresentation, mode);
+            chown(full.fileSystemRepresentation, uid, gid);
         }
     }
     return YES;
@@ -3666,6 +3674,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
 }
 
 - (NSDictionary *)opInstall:(NSDictionary *)request {
+    NSTimeInterval tInstallStart = [NSDate timeIntervalSinceReferenceDate];
     NSString *inputPath = request[@"path"];
     if (![inputPath isKindOfClass:NSString.class] || inputPath.length == 0) {
         return @{ @"ok": @NO, @"error": @"Missing file path." };
@@ -3721,16 +3730,22 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
         cleanup();
         return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
     }
+    NSTimeInterval tExtract = [NSDate timeIntervalSinceReferenceDate];
     if (!TMZipExtract(path, staging, &err)) {
         cleanup();
         return @{ @"ok": @NO, @"error": [@"Could not unpack .tendies: " stringByAppendingString:TMExtractErrorMessage(err)] };
     }
+    long long extractMs = TMMsSince(tExtract);
 
+    NSTimeInterval tFind = [NSDate timeIntervalSinceReferenceDate];
     NSArray<NSDictionary *> *descriptors = [self findDescriptorsInRoot:staging error:&err];
     if (!descriptors) {
         cleanup();
         return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
     }
+    long long findMs = TMMsSince(tFind);
+    long long prepMs = 0;
+    long long copyMs = 0;
 
     uid_t uid; gid_t gid;
     TMGetOwner(container, &uid, &gid);
@@ -3752,6 +3767,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     }
 
     for (NSDictionary *desc in descriptors) {
+        NSTimeInterval tPrep = [NSDate timeIntervalSinceReferenceDate];
         NSString *sourceFolder = desc[@"url"];
         NSString *ext = desc[@"ext"];
 
@@ -3825,6 +3841,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
                       sourceFolder.lastPathComponent, displayName);
             }
         }
+        prepMs += TMMsSince(tPrep);
 
         NSString *folderName = TMNewUUID();
         NSMutableArray<NSDictionary *> *descriptorEntries = [NSMutableArray array];
@@ -3844,7 +3861,10 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
 
             NSString *dest = [descDir stringByAppendingPathComponent:folderName];
             NSError *copyErr = nil;
-            if ([self copyTree:sourceFolder to:dest uid:uid gid:gid error:&copyErr]) {
+            NSTimeInterval tCopy = [NSDate timeIntervalSinceReferenceDate];
+            BOOL copied = [self copyTree:sourceFolder to:dest uid:uid gid:gid error:&copyErr];
+            copyMs += TMMsSince(tCopy);
+            if (copied) {
                 NSDictionary *entry = @{ @"extension": targetExt, @"folder": folderName };
                 NSLog(@"[tendiesd] installed descriptor ext=%@ folder=%@ id=%@", targetExt, folderName, newID ?: @"(symbolic)");
                 if (t == 0) {
@@ -3893,9 +3913,14 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
         return @{ @"ok": @NO, @"error": @"Failed to write the installed-wallpapers manifest." };
     }
 
+    NSTimeInterval tReload = [NSDate timeIntervalSinceReferenceDate];
     int killed = [self reloadPosterBoardForContainer:container];
+    long long reloadMs = TMMsSince(tReload);
+    long long totalMs = TMMsSince(tInstallStart);
     NSLog(@"[tendiesd] install complete name=%@ source=%@ descriptors=%lu entries=%lu killedPosterBoard=%d",
           displayName, path.lastPathComponent, (unsigned long)seenFolders.count, (unsigned long)entries.count, killed);
+    NSLog(@"[tendiesd] install timing ms: extract=%lld find=%lld prep=%lld copy=%lld reload=%lld total=%lld",
+          extractMs, findMs, prepMs, copyMs, reloadMs, totalMs);
     cleanup();
     installedAt = record[@"installedAt"];
 

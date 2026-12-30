@@ -903,9 +903,8 @@ static UIImage *TMOtherTileImage(void) {
         NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
         NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : displayName;
         NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-        TMTriggerCollectionsRefreshAsync(nil);
         NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
+            @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
             name, count, count.integerValue == 1 ? @"" : @"s"];
         NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
         if (warnings.count > 0) {
@@ -958,7 +957,6 @@ static UIImage *TMOtherTileImage(void) {
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
         NSArray *errors = [resp[@"errors"] isKindOfClass:NSArray.class] ? resp[@"errors"] : nil;
         if (removed.integerValue > 0) {
-            TMTriggerCollectionsRefreshAsync(nil);
             [self_ applyLocalRemovalForKeys:keys];
         }
         [self_ reloadList];
@@ -967,7 +965,7 @@ static UIImage *TMOtherTileImage(void) {
                                  removed, removed.integerValue == 1 ? @"" : @"s", [errors componentsJoinedByString:@"\n"]];
             [self_ showAlertWithTitle:@"Removed With Issues" message:message offerRespring:removed.integerValue > 0];
         } else {
-            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
+            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted. If the change does not appear, tap Refresh Collections in the … menu or respring.",
                                  removed, removed.integerValue == 1 ? @"" : @"s"];
             [self_ showAlertWithTitle:@"Removed" message:message];
         }
@@ -1040,14 +1038,13 @@ static UIImage *TMOtherTileImage(void) {
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
-        if (removed.integerValue > 0) TMTriggerCollectionsRefreshAsync(nil);
         if ([scope isEqualToString:@"managed"]) {
             self_.managedItems = @[];
             [self_.tableView reloadData];
             [self_ updateViewState];
         }
         [self_ reloadList];
-        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
+        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted. If the change does not appear, tap Refresh Collections in the … menu or respring.",
                              removed, removed.integerValue == 1 ? @"" : @"s"];
         [self_ showAlertWithTitle:successTitle message:message];
     }];

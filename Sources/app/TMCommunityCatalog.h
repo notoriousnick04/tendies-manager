@@ -34,6 +34,13 @@ NS_ASSUME_NONNULL_BEGIN
                        to:(NSURL *)destinationURL
                completion:(void (^)(NSError *_Nullable error))completion;
 
+/// Same download with byte progress on the main queue. expectedBytes is -1
+/// until the server reports Content-Length.
+- (void)downloadWallpaper:(TMCommunityWallpaper *)wallpaper
+                       to:(NSURL *)destinationURL
+                 progress:(void (^ _Nullable)(long long writtenBytes, long long expectedBytes))progress
+               completion:(void (^)(NSError *_Nullable error))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

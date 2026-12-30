@@ -684,7 +684,17 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
                          [NSString stringWithFormat:@"cap-%@.tendies", safeID]];
 
     __weak typeof(self) weakSelf = self;
-    [self.catalog downloadWallpaper:item to:[NSURL fileURLWithPath:tmpPath] completion:^(NSError *error) {
+    __block NSInteger lastPercent = -1;
+    [self.catalog downloadWallpaper:item to:[NSURL fileURLWithPath:tmpPath]
+                           progress:^(long long writtenBytes, long long expectedBytes) {
+        if (expectedBytes <= 0) return;
+        NSInteger percent = (NSInteger)((writtenBytes * 100) / expectedBytes);
+        if (percent > 99) percent = 99;
+        if (percent == lastPercent) return;
+        lastPercent = percent;
+        [weakSelf.installButton setButtonTitle:[NSString stringWithFormat:@"Downloading… %ld%%", (long)percent]
+                                        symbol:@"arrow.down.circle"];
+    } completion:^(NSError *error) {
         TMWallpaperDetailViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
         if (error) {
@@ -711,9 +721,8 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             }
             NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
             NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-            TMTriggerCollectionsRefreshAsync(nil);
             NSMutableString *message = [NSMutableString stringWithFormat:
-                @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
+                @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
                 item.name, count, count.integerValue == 1 ? @"" : @"s"];
             NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
             if (warnings.count > 0) {

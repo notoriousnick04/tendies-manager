@@ -25,6 +25,81 @@ static NSString *TMCatalogCachePath(void) {
 - (nullable NSArray<TMCommunityWallpaper *> *)parseData:(NSData *)data error:(NSError **)error;
 @end
 
+@interface TMCommunityDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, strong) NSURL *destinationURL;
+@property (nonatomic, strong, nullable) NSURLSession *session;
+@property (nonatomic, copy) void (^progress)(long long writtenBytes, long long expectedBytes);
+@property (nonatomic, copy) void (^completion)(NSError *_Nullable error);
+@property (nonatomic, strong, nullable) NSError *resultError;
+@property (nonatomic, assign) BOOL moved;
+@end
+
+@implementation TMCommunityDownloadDelegate
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    void (^progress)(long long, long long) = self.progress;
+    if (!progress) return;
+    int64_t expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : -1;
+    dispatch_async(dispatch_get_main_queue(), ^{ progress(totalBytesWritten, expected); });
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    NSURLResponse *response = downloadTask.response;
+    if ([response isKindOfClass:NSHTTPURLResponse.class] &&
+        ((NSHTTPURLResponse *)response).statusCode != 200) {
+        self.resultError = TMCatalogError(11, [NSString stringWithFormat:@"Download returned HTTP %ld.",
+                                               (long)((NSHTTPURLResponse *)response).statusCode]);
+        return;
+    }
+    if (!location) {
+        self.resultError = TMCatalogError(12, @"Download finished without a file.");
+        return;
+    }
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:location.path error:nil];
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    if (size == 0) {
+        self.resultError = TMCatalogError(13, @"The downloaded wallpaper file is empty.");
+        return;
+    }
+    if (size > kMaxWallpaperBytes) {
+        self.resultError = TMCatalogError(14, @"The downloaded wallpaper exceeds the 1 GB limit.");
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm removeItemAtURL:self.destinationURL error:nil];
+    NSError *moveError = nil;
+    if (![fm moveItemAtURL:location toURL:self.destinationURL error:&moveError]) {
+        self.resultError = TMCatalogError(15, [@"Could not store the download: " stringByAppendingString:moveError.localizedDescription ?: @"unknown error"]);
+        return;
+    }
+    self.moved = YES;
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSError *resultError = self.resultError;
+    if (!resultError && error) {
+        resultError = TMCatalogError(10, [@"Download failed: " stringByAppendingString:error.localizedDescription]);
+    } else if (!resultError && !self.moved) {
+        resultError = TMCatalogError(12, @"Download finished without a file.");
+    }
+    void (^completion)(NSError *) = self.completion;
+    self.completion = nil;
+    self.progress = nil;
+    NSURLSession *sessionToStop = self.session;
+    self.session = nil;
+    [sessionToStop finishTasksAndInvalidate];
+    if (completion) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(resultError); });
+    }
+}
+
+@end
 @implementation TMCommunityCatalog
 
 + (instancetype)sharedCatalog {
@@ -136,44 +211,27 @@ static NSURL *TMResolveRelativeURL(NSString *baseString, id relative) {
     [task resume];
 }
 
+
 - (void)downloadWallpaper:(TMCommunityWallpaper *)wallpaper
                        to:(NSURL *)destinationURL
+               completion:(void (^)(NSError *_Nullable))completion {
+    [self downloadWallpaper:wallpaper to:destinationURL progress:nil completion:completion];
+}
+
+- (void)downloadWallpaper:(TMCommunityWallpaper *)wallpaper
+                       to:(NSURL *)destinationURL
+                 progress:(void (^ _Nullable)(long long, long long))progress
                completion:(void (^)(NSError *_Nullable))completion {
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
     config.timeoutIntervalForResource = 300;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-    NSURLSessionDownloadTask *task =
-        [session downloadTaskWithURL:wallpaper.fileURL
-                   completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
-            NSError *resultError = nil;
-            if (error) {
-                resultError = TMCatalogError(10, [@"Download failed: " stringByAppendingString:error.localizedDescription]);
-            } else if ([response isKindOfClass:NSHTTPURLResponse.class] &&
-                       ((NSHTTPURLResponse *)response).statusCode != 200) {
-                resultError = TMCatalogError(11, [NSString stringWithFormat:@"Download returned HTTP %ld.", (long)((NSHTTPURLResponse *)response).statusCode]);
-            } else if (!location) {
-                resultError = TMCatalogError(12, @"Download finished without a file.");
-            } else {
-                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:location.path error:nil];
-                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
-                if (size == 0) {
-                    resultError = TMCatalogError(13, @"The downloaded wallpaper file is empty.");
-                } else if (size > kMaxWallpaperBytes) {
-                    resultError = TMCatalogError(14, @"The downloaded wallpaper exceeds the 1 GB limit.");
-                } else {
-                    NSFileManager *fm = NSFileManager.defaultManager;
-                    [fm removeItemAtURL:destinationURL error:nil];
-                    NSError *moveError = nil;
-                    if (![fm moveItemAtURL:location toURL:destinationURL error:&moveError]) {
-                        resultError = TMCatalogError(15, [@"Could not store the download: " stringByAppendingString:moveError.localizedDescription ?: @"unknown error"]);
-                    }
-                }
-            }
-            [session finishTasksAndInvalidate];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(resultError); });
-        }];
+    TMCommunityDownloadDelegate *delegate = [[TMCommunityDownloadDelegate alloc] init];
+    delegate.destinationURL = destinationURL;
+    delegate.progress = progress;
+    delegate.completion = completion;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    delegate.session = session;
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:wallpaper.fileURL];
     [task resume];
 }
-
 @end
