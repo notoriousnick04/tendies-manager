@@ -2,10 +2,12 @@
 #import "TMUtil.h"
 #import "TMZip.h"
 #import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <sys/utsname.h>
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.4.5";
+NSString *const TMDaemonVersion = @"1.4.6";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -84,6 +86,79 @@ static void TMGetOwner(NSString *path, uid_t *uid, gid_t *gid) {
 
 static NSString *TMExtractErrorMessage(NSError *error) {
     return error.localizedDescription ?: @"Unknown error";
+}
+
+static NSString *TMStringFromSysctl(const char *name) {
+    size_t size = 0;
+    if (sysctlbyname(name, NULL, &size, NULL, 0) != 0 || size == 0) return nil;
+    char *buf = calloc(1, size + 1);
+    if (!buf) return nil;
+    NSString *value = nil;
+    if (sysctlbyname(name, buf, &size, NULL, 0) == 0) {
+        value = [NSString stringWithUTF8String:buf];
+    }
+    free(buf);
+    return value;
+}
+
+static NSString *TMDeviceSummary(void) {
+    struct utsname uts;
+    NSString *machine = nil;
+    if (uname(&uts) == 0) machine = [NSString stringWithUTF8String:uts.machine];
+    NSString *hwModel = TMStringFromSysctl("hw.model");
+    NSString *osVersion = TMStringFromSysctl("kern.osversion");
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    NSOperatingSystemVersion v = pi.operatingSystemVersion;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (machine) [parts addObject:[@"machine=" stringByAppendingString:machine]];
+    if (hwModel && ![hwModel isEqualToString:machine ?: @""]) {
+        [parts addObject:[@"hw.model=" stringByAppendingString:hwModel]];
+    }
+    [parts addObject:[NSString stringWithFormat:@"iOS=%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion]];
+    if (osVersion) [parts addObject:[@"build=" stringByAppendingString:osVersion]];
+    return [parts componentsJoinedByString:@" "];
+}
+
+/// Reads at most maxBytes from the end of a file, dropping the partial first
+/// line left by the seek so the bundle starts on a clean log entry.
+static NSString *TMTailFile(NSString *path, NSUInteger maxBytes) {
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (!attrs) return @"(log file not found)";
+    if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) return @"(not a regular file)";
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    if (size == 0) return @"(log file is empty)";
+
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return @"(log file unreadable)";
+    NSData *data = nil;
+    @try {
+        if (size > maxBytes) [handle seekToFileOffset:size - maxBytes];
+        data = [handle readDataToEndOfFile];
+    } @catch (NSException *exception) {
+        data = nil;
+    } @finally {
+        [handle closeFile];
+    }
+    if (!data) return @"(log read failed)";
+    if (size > maxBytes) {
+        const uint8_t newline = '\n';
+        NSRange firstLine = [data rangeOfData:[NSData dataWithBytes:&newline length:1]
+                                      options:0
+                                        range:NSMakeRange(0, MIN(data.length, (NSUInteger)4096))];
+        if (firstLine.location != NSNotFound) {
+            data = [data subdataWithRange:NSMakeRange(NSMaxRange(firstLine), data.length - NSMaxRange(firstLine))];
+        }
+    }
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    return text.length ? text : @"(log decode failed)";
+}
+
+static NSString *TMDescribePlistValue(id value) {
+    if (!value) return @"nil";
+    if ([value isKindOfClass:NSString.class]) return value;
+    if ([value isKindOfClass:NSNumber.class]) return [(NSNumber *)value stringValue];
+    return [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
 }
 
 #pragma mark - Store
@@ -517,6 +592,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             continue;
         }
         [usedIDs addObject:newID];
+        NSLog(@"[tendiesd] migration folder=%@ oldID=%@ newID=%@ copies=%lu", folder, oldID, newID, (unsigned long)paths.count);
         for (NSString *path in paths) {
             if ([self rewriteIdentifiersInFolder:path newID:newID]) {
                 rewritten++;
@@ -768,6 +844,245 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     return resp;
 }
 
+#pragma mark - Log bundle
+
+static NSString *TMTrimmedRequestString(NSDictionary *request, NSString *key) {
+    id value = request[key];
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *s = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (s.length > 240) s = [s substringToIndex:240];
+    return s;
+}
+
+static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUInteger maxChars) {
+    if (items.count == 0) return @"(none)";
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger count = MIN(items.count, limit);
+    for (NSUInteger i = 0; i < count; i++) {
+        if (i) [out appendString:@", "];
+        [out appendString:items[i]];
+        if (out.length >= maxChars) {
+            [out appendString:@"…"];
+            break;
+        }
+    }
+    if (items.count > count && out.length < maxChars) {
+        [out appendFormat:@" (+%lu more)", (unsigned long)(items.count - count)];
+    }
+    return out.length > maxChars ? [[out substringToIndex:maxChars] stringByAppendingString:@"…"] : out;
+}
+
+- (NSString *)descriptorDetailLineForPath:(NSString *)path {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *rawID = [NSString stringWithContentsOfFile:[path stringByAppendingPathComponent:kMarkerDescriptorID]
+                                                encoding:NSUTF8StringEncoding error:nil];
+    NSString *markerID = rawID ? [rawID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+    id userInfo = TMReadPlist([path stringByAppendingPathComponent:kMarkerUserInfo]);
+    NSString *userInfoID = [userInfo isKindOfClass:NSDictionary.class]
+        ? TMDescribePlistValue(((NSDictionary *)userInfo)[@"wallpaperRepresentingIdentifier"]) : @"(missing)";
+
+    NSMutableArray<NSString *> *wallpaperIDs = [NSMutableArray array];
+    NSMutableArray<NSString *> *contentNames = [NSMutableArray array];
+    NSMutableArray<NSString *> *suggestionStrings = [NSMutableArray array];
+    NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:path];
+    NSUInteger seen = 0;
+    for (NSString *rel in enumerator) {
+        if (++seen > 4000) break;
+        if (![rel.lastPathComponent isEqualToString:kMarkerWallpaper]) continue;
+        id plist = TMReadPlist([path stringByAppendingPathComponent:rel]);
+        if (![plist isKindOfClass:NSDictionary.class]) continue;
+        id ident = ((NSDictionary *)plist)[@"identifier"];
+        if (ident) [wallpaperIDs addObject:[NSString stringWithFormat:@"%@=%@", rel.lastPathComponent, TMDescribePlistValue(ident)]];
+    }
+
+    id suggestion = TMReadPlist([path stringByAppendingPathComponent:kMarkerSuggestion]);
+    if ([suggestion isKindOfClass:NSDictionary.class]) {
+        id objects = ((NSDictionary *)suggestion)[@"$objects"];
+        if ([objects isKindOfClass:NSArray.class]) {
+            for (id obj in (NSArray *)objects) {
+                if (![obj isKindOfClass:NSString.class]) continue;
+                NSString *s = obj;
+                if ([s isEqualToString:@"$null"]) continue;
+                if ([s rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789."]].location != NSNotFound ||
+                    [s rangeOfString:@"com.apple."].location != NSNotFound) {
+                    [suggestionStrings addObject:s];
+                }
+                if (suggestionStrings.count >= 12) break;
+            }
+        }
+    }
+
+    NSString *versionsDir = [path stringByAppendingPathComponent:@"versions"];
+    NSArray<NSString *> *versions = TMIsDirectory(versionsDir)
+        ? [[fm contentsOfDirectoryAtPath:versionsDir error:nil] sortedArrayUsingSelector:@selector(compare:)] : @[];
+    for (NSString *version in versions) {
+        if ([version hasPrefix:@"."]) continue;
+        NSString *contentsDir = [[versionsDir stringByAppendingPathComponent:version]
+                                 stringByAppendingPathComponent:@"contents"];
+        if (!TMIsDirectory(contentsDir)) continue;
+        NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:contentsDir error:nil]
+                                      sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *name in names) {
+            if ([name isEqualToString:@".DS_Store"]) continue;
+            [contentNames addObject:[NSString stringWithFormat:@"v%@/%@", version, name]];
+        }
+    }
+
+    return [NSString stringWithFormat:@"id=%@ userInfo=%@ wallpaper=[%@] suggestion=[%@] contents=[%@] size=%llu",
+            markerID.length ? markerID : @"(missing)",
+            userInfoID,
+            TMShortList(wallpaperIDs, 6, 220),
+            TMShortList(suggestionStrings, 8, 180),
+            TMShortList(contentNames, 6, 260),
+            TMDirectorySize(path)];
+}
+
+- (NSString *)datastoreSummaryForContainer:(NSString *)container {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+    if (!TMIsDirectory(root)) return [@"missing datastore root: " stringByAppendingString:root];
+    NSMutableString *out = [NSMutableString string];
+    NSArray<NSString *> *children = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    [out appendFormat:@"root=%@\nchildren=%@\n", root, TMShortList(children, 16, 300)];
+    for (NSString *child in children) {
+        if ([child hasPrefix:@"."]) continue;
+        NSString *dir = [root stringByAppendingPathComponent:child];
+        if (!TMIsDirectory(dir)) continue;
+        NSArray<NSString *> *items = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *itemDescriptions = [NSMutableArray array];
+        for (NSString *item in items) {
+            if ([item hasPrefix:@"."]) continue;
+            NSString *itemPath = [dir stringByAppendingPathComponent:item];
+            if (TMIsDirectory(itemPath)) {
+                [itemDescriptions addObject:[item stringByAppendingString:@"/"]];
+            } else {
+                unsigned long long size = TMDirectorySize(itemPath);
+                [itemDescriptions addObject:[NSString stringWithFormat:@"%@(%llu)", item, size]];
+            }
+        }
+        [out appendFormat:@"%@: %@\n", child, TMShortList(itemDescriptions, 24, 500)];
+    }
+    return out;
+}
+
+- (NSDictionary *)opCollectLogs:(NSDictionary *)request {
+    NSDictionary *diag = [self opDiagnostics];
+    if (![diag[@"ok"] boolValue]) return diag;
+    NSError *err = nil;
+    NSString *container = [self posterBoardContainer:&err];
+    NSString *extRoot = container ? [self extensionsRootForContainer:container] : nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
+    NSString *generated = [formatter stringFromDate:[NSDate date]];
+
+    NSString *appVersion = TMTrimmedRequestString(request, @"appVersion") ?: @"?";
+    NSString *appBuild = TMTrimmedRequestString(request, @"appBuild") ?: @"?";
+    NSString *appIOS = TMTrimmedRequestString(request, @"appiOS") ?: @"?";
+    NSString *appDevice = TMTrimmedRequestString(request, @"appDevice") ?: @"?";
+    NSString *appScreen = TMTrimmedRequestString(request, @"appScreen") ?: @"?";
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:@"=== Tendies Manager log bundle ==="];
+    [lines addObject:[@"generated: " stringByAppendingString:generated]];
+    [lines addObject:[NSString stringWithFormat:@"app: %@ (%@) iOS=%@ device=%@ screen=%@", appVersion, appBuild, appIOS, appDevice, appScreen]];
+    [lines addObject:[NSString stringWithFormat:@"daemon: %@ device: %@", TMDaemonVersion, TMDeviceSummary()]];
+    [lines addObject:@""];
+    [lines addObject:@"--- Diagnostics ---"];
+    [lines addObject:[NSString stringWithFormat:@"daemon version: %@", diag[@"version"] ?: @"?"]];
+    [lines addObject:[NSString stringWithFormat:@"manifest schema: %@", diag[@"manifestSchema"] ?: @"?"]];
+    if ([diag[@"pbFound"] boolValue]) {
+        [lines addObject:[NSString stringWithFormat:@"PosterBoard container: %@", diag[@"pbContainer"] ?: @"?"]];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"PosterBoard container: NOT FOUND (%@)", diag[@"pbError"] ?: @"no detail"]];
+    }
+    if ([diag[@"extensionsRoot"] isKindOfClass:NSString.class]) {
+        [lines addObject:[NSString stringWithFormat:@"extensions root: %@ (%@)",
+                          diag[@"extensionsRoot"], [diag[@"extensionsRootExists"] boolValue] ? @"present" : @"missing"]];
+    }
+    NSArray<NSDictionary *> *extensions = [diag[@"extensions"] isKindOfClass:NSArray.class] ? diag[@"extensions"] : @[];
+    if (extensions.count == 0) [lines addObject:@"extensions: none"];
+    for (NSDictionary *summary in extensions) {
+        if (![summary isKindOfClass:NSDictionary.class]) continue;
+        NSArray<NSString *> *ids = [summary[@"numericIDs"] isKindOfClass:NSArray.class] ? summary[@"numericIDs"] : @[];
+        [lines addObject:[NSString stringWithFormat:@"extension %@: descriptors=%@ numericIDs=[%@] folders=[%@]",
+                          summary[@"extension"] ?: @"?",
+                          summary[@"descriptorCount"] ?: @0,
+                          TMShortList(ids, 40, 500),
+                          TMShortList([summary[@"folders"] isKindOfClass:NSArray.class] ? summary[@"folders"] : @[], 16, 320)]];
+    }
+    [lines addObject:[NSString stringWithFormat:@"manifest: packs=%@ entries=%@ live=%@ missing=%@",
+                      diag[@"manifestPacks"] ?: @0, diag[@"manifestEntries"] ?: @0,
+                      diag[@"liveManagedEntries"] ?: @0, diag[@"missingManagedEntries"] ?: @0]];
+    NSDictionary *pc = [diag[@"prefsContainer"] isKindOfClass:NSDictionary.class] ? diag[@"prefsContainer"] : @{};
+    NSDictionary *pg = [diag[@"prefsGlobal"] isKindOfClass:NSDictionary.class] ? diag[@"prefsGlobal"] : @{};
+    [lines addObject:[NSString stringWithFormat:@"prefs container: exists=%@ reset=%@ locale=%@",
+                      [pc[@"exists"] boolValue] ? @"yes" : @"no",
+                      [pc[@"resetProtections"] boolValue] ? @"yes" : @"no",
+                      [pc[@"localeDidChange"] boolValue] ? @"yes" : @"no"]];
+    [lines addObject:[NSString stringWithFormat:@"prefs global: exists=%@ reset=%@ locale=%@",
+                      [pg[@"exists"] boolValue] ? @"yes" : @"no",
+                      [pg[@"resetProtections"] boolValue] ? @"yes" : @"no",
+                      [pg[@"localeDidChange"] boolValue] ? @"yes" : @"no"]];
+    [lines addObject:@""];
+    [lines addObject:@"--- Datastore ---"];
+    [lines addObject:container ? [self datastoreSummaryForContainer:container] : @"(no container)"];
+    [lines addObject:@"--- Installed manifest ---"];
+
+    NSArray<NSDictionary *> *manifest = [self loadManifest];
+    [lines addObject:[NSString stringWithFormat:@"manifest path: %@ entries=%lu", self.manifestPath, (unsigned long)manifest.count]];
+    for (NSDictionary *record in manifest) {
+        if (![record isKindOfClass:NSDictionary.class]) continue;
+        NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+        [lines addObject:[NSString stringWithFormat:@"pack: name=%@ source=%@ target=%@ entries=%lu",
+                          record[@"name"] ?: @"?", record[@"source"] ?: @"?", record[@"target"] ?: @"?", (unsigned long)entries.count]];
+        for (NSDictionary *entry in entries) {
+            if (![entry isKindOfClass:NSDictionary.class]) continue;
+            NSString *ext = entry[@"extension"];
+            NSString *folder = entry[@"folder"];
+            if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+            NSString *path = [[[extRoot stringByAppendingPathComponent:ext]
+                               stringByAppendingPathComponent:@"descriptors"]
+                              stringByAppendingPathComponent:folder];
+            if (TMIsDirectory(path)) {
+                [lines addObject:[NSString stringWithFormat:@"  entry %@/%@: %@", ext, folder, [self descriptorDetailLineForPath:path]]];
+            } else {
+                [lines addObject:[NSString stringWithFormat:@"  entry %@/%@: MISSING", ext, folder]];
+            }
+        }
+    }
+    [lines addObject:@""];
+    [lines addObject:@"--- Descriptor details (unmanaged included) ---"];
+    for (NSDictionary *summary in extensions) {
+        if (![summary isKindOfClass:NSDictionary.class]) continue;
+        NSString *ext = summary[@"extension"];
+        if (![ext isKindOfClass:NSString.class]) continue;
+        NSString *descDir = [[extRoot stringByAppendingPathComponent:ext] stringByAppendingPathComponent:@"descriptors"];
+        NSArray<NSString *> *folders = [[fm contentsOfDirectoryAtPath:descDir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        NSUInteger shown = 0;
+        for (NSString *folder in folders) {
+            if ([folder hasPrefix:@"."] || !TMIsSafeComponent(folder)) continue;
+            NSString *path = [descDir stringByAppendingPathComponent:folder];
+            if (!TMIsDirectory(path)) continue;
+            if (shown >= 24) {
+                [lines addObject:[NSString stringWithFormat:@"  %@: … more descriptors omitted", ext]];
+                break;
+            }
+            [lines addObject:[NSString stringWithFormat:@"  %@/%@: %@", ext, folder, [self descriptorDetailLineForPath:path]]];
+            shown++;
+        }
+        if (shown == 0) [lines addObject:[NSString stringWithFormat:@"  %@: (no descriptor folders)", ext]];
+    }
+    [lines addObject:@""];
+    [lines addObject:@"--- tendiesd.log tail (max 192 KiB) ---"];
+    [lines addObject:TMTailFile(@"/var/jb/var/log/tendiesd.log", (NSUInteger)(192 * 1024))];
+
+    NSString *text = [lines componentsJoinedByString:@"\n"];
+    return @{ @"ok": @YES, @"text": text, @"generated": generated, @"version": TMDaemonVersion };
+}
+
 #pragma mark - Install
 
 - (void)removeEntries:(NSArray<NSDictionary *> *)entries extensionsRoot:(NSString *)extRoot {
@@ -916,6 +1231,7 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
             NSError *copyErr = nil;
             if ([self copyTree:sourceFolder to:dest uid:uid gid:gid error:&copyErr]) {
                 NSDictionary *entry = @{ @"extension": targetExt, @"folder": folderName };
+                NSLog(@"[tendiesd] installed descriptor ext=%@ folder=%@ id=%@", targetExt, folderName, newID ?: @"(symbolic)");
                 if (t == 0) {
                     descriptorEntries = [NSMutableArray arrayWithObject:entry];
                     primaryOK = YES;
@@ -961,6 +1277,8 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     }
 
     int killed = [self reloadPosterBoardForContainer:container];
+    NSLog(@"[tendiesd] install complete name=%@ source=%@ descriptors=%lu entries=%lu killedPosterBoard=%d",
+          displayName, path.lastPathComponent, (unsigned long)seenFolders.count, (unsigned long)entries.count, killed);
     cleanup();
     installedAt = record[@"installedAt"];
 
@@ -1205,6 +1523,7 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     [self saveManifest:manifest];
     int killed = 0;
     if (removed > 0) {
+        NSLog(@"[tendiesd] removed %d descriptor(s) keys=%lu errors=%lu", removed, (unsigned long)keys.count, (unsigned long)errors.count);
         killed = [self reloadPosterBoardForContainer:container];
     }
     NSMutableDictionary *resp = [@{
@@ -1245,7 +1564,10 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
         }
         [self saveManifest:@[]];
         int killed = 0;
-        if (removed > 0) killed = [self reloadPosterBoardForContainer:container];
+        if (removed > 0) {
+            NSLog(@"[tendiesd] reset managed removed=%d", removed);
+            killed = [self reloadPosterBoardForContainer:container];
+        }
         return @{
             @"ok": @YES,
             @"removed": @(removed),
@@ -1255,6 +1577,7 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     } else if ([scope isEqualToString:@"collections"]) {
         // Collections refresh is non-destructive: stock and user descriptors
         // stay in place; merge PosterBoard's reload flags and restart it.
+        NSLog(@"[tendiesd] reset collections refresh requested");
         int killed = [self reloadPosterBoardForContainer:container];
         return @{ @"ok": @YES, @"removed": @0, @"refreshed": @YES, @"killedPosterBoard": @(killed) };
     }
@@ -1286,6 +1609,7 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
             [self migrateLegacyInstallsIfNeeded];
             if ([op isEqualToString:@"status"]) return [self opStatus];
             if ([op isEqualToString:@"diagnostics"]) return [self opDiagnostics];
+            if ([op isEqualToString:@"collectlogs"]) return [self opCollectLogs:request];
             if ([op isEqualToString:@"list"]) return [self opList];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
