@@ -7,15 +7,16 @@
 #import <unistd.h>
 #import <time.h>
 #import <math.h>
+#import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.10";
+NSString *const TMDaemonVersion = @"1.4.11";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 8;
+static const NSInteger kCurrentManifestSchema = 9;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -28,6 +29,7 @@ static NSString *const kMarkerDescriptorID = @"com.apple.posterkit.provider.desc
 static NSString *const kMarkerUserInfo = @"com.apple.posterkit.provider.contents.userInfo";
 static NSString *const kMarkerSuggestion = @"com.apple.posterkit.provider.identifierURL.suggestionMetadata.plist";
 static NSString *const kMarkerWallpaper = @"Wallpaper.plist";
+static NSString *const kMarkerGalleryOptions = @"com.apple.posterkit.provider.contents.galleryOptions";
 
 static const unsigned long long kMaxTendiesFileBytes = 1024ULL * 1024ULL * 1024ULL;
 
@@ -616,6 +618,61 @@ static NSArray<NSString *> *TMWallpaperBundlesInContents(NSString *contentsDir) 
     }
     [out sortUsingSelector:@selector(compare:)];
     return out;
+}
+
+static BOOL TMIsValidGalleryOptionsData(NSData *data) {
+    if (data.length == 0 || data.length > 256 * 1024) return NO;
+    id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                       options:NSPropertyListImmutable
+                                                        format:NULL
+                                                         error:nil];
+    if (![obj isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *dict = obj;
+    return [dict[@"$archiver"] isEqual:@"NSKeyedArchiver"] &&
+           [dict[@"$objects"] isKindOfClass:NSArray.class] &&
+           [dict[@"$top"] isKindOfClass:NSDictionary.class];
+}
+
+/// Embedded fallback when no stock Collections descriptor on the device
+/// carries a galleryOptions archive. Serialized as XML NSKeyedArchiver with
+/// null localization keys.
+static NSData *TMDefaultGalleryOptionsData(void) {
+    static NSData *data = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSDictionary *options = @{
+            @"$class": @{ @"CF$UID": @2 },
+            @"allowsSystemSuggestedComplications": @NO,
+            @"allowsSystemSuggestedComplicationsInLandscape": @YES,
+            @"descriptiveTextLocalizationKey": @{ @"CF$UID": @0 },
+            @"displayNameLocalizationKey": @{ @"CF$UID": @0 },
+            @"featuredConfidenceLevel": @1,
+            @"focus": @0,
+            @"hero": @NO,
+            @"inlineComplication": @{ @"CF$UID": @0 },
+            @"modularComplications": @{ @"CF$UID": @0 },
+            @"modularLandscapeComplications": @{ @"CF$UID": @0 },
+            @"onlyEligibleForMadeForFocusSection": @NO,
+            @"photoSubtype": @0,
+            @"shouldShowAsShuffleStack": @NO,
+            @"spokenNameLocalizationKey": @{ @"CF$UID": @0 }
+        };
+        NSDictionary *klass = @{
+            @"$classes": @[ @"ATXPosterDescriptorGalleryOptions", @"NSObject" ],
+            @"$classname": @"ATXPosterDescriptorGalleryOptions"
+        };
+        NSDictionary *archive = @{
+            @"$archiver": @"NSKeyedArchiver",
+            @"$objects": @[ @"$null", options, klass ],
+            @"$top": @{ @"root": @{ @"CF$UID": @1 } },
+            @"$version": @100000
+        };
+        data = [NSPropertyListSerialization dataWithPropertyList:archive
+                                                          format:NSPropertyListXMLFormat_v1_0
+                                                         options:0
+                                                           error:nil];
+    });
+    return data;
 }
 
 @implementation TMStore
@@ -1293,13 +1350,83 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     return YES;
 }
 
+/// Reads a valid galleryOptions archive from another descriptor (preferring
+/// stock Collections entries) so copied descriptors get the exact archive the
+/// current iOS build expects.
+- (NSData *)galleryOptionsTemplateDataAvoidingFolder:(NSString *)avoidFolder
+                                      extensionsRoot:(NSString *)extRoot {
+    if (!TMIsDirectory(extRoot)) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *avoidPath = avoidFolder.stringByStandardizingPath;
+    NSArray<NSString *> *exts = [[fm contentsOfDirectoryAtPath:extRoot error:nil]
+                                 sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSUInteger extSeen = 0;
+    for (NSString *ext in exts) {
+        if (++extSeen > 64 || !TMIsSafeExtension(ext)) continue;
+        NSString *descDir = [[extRoot stringByAppendingPathComponent:ext]
+                             stringByAppendingPathComponent:@"descriptors"];
+        if (!TMIsDirectory(descDir)) continue;
+        NSArray<NSString *> *folders = [[fm contentsOfDirectoryAtPath:descDir error:nil]
+                                        sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        NSUInteger folderSeen = 0;
+        for (NSString *folder in folders) {
+            if (++folderSeen > 128 || [folder hasPrefix:@"."] || !TMIsSafeComponent(folder)) continue;
+            NSString *path = [descDir stringByAppendingPathComponent:folder];
+            if (!TMPathInside(path, descDir) || !TMIsDirectory(path)) continue;
+            if ([path.stringByStandardizingPath isEqualToString:avoidPath]) continue;
+            NSString *versionsDir = [path stringByAppendingPathComponent:@"versions"];
+            NSArray<NSString *> *versions = TMNumericSubdirectories(versionsDir);
+            NSUInteger versionSeen = 0;
+            for (NSString *version in versions) {
+                if (++versionSeen > 8) break;
+                NSString *contents = [[versionsDir stringByAppendingPathComponent:version]
+                                      stringByAppendingPathComponent:@"contents"];
+                NSString *candidate = [contents stringByAppendingPathComponent:kMarkerGalleryOptions];
+                NSData *data = [NSData dataWithContentsOfFile:candidate];
+                if (TMIsValidGalleryOptionsData(data)) return data;
+            }
+        }
+    }
+    return nil;
+}
+
+- (BOOL)ensureGalleryOptionsInContents:(NSString *)contentsDir
+                      descriptorFolder:(NSString *)folder
+                        extensionsRoot:(NSString *)extRoot
+                               changed:(BOOL *)changed
+                                 error:(NSError **)error {
+    NSString *path = [contentsDir stringByAppendingPathComponent:kMarkerGalleryOptions];
+    NSData *existing = [NSData dataWithContentsOfFile:path];
+    if (TMIsValidGalleryOptionsData(existing)) return YES;
+
+    NSData *template = [self galleryOptionsTemplateDataAvoidingFolder:folder extensionsRoot:extRoot];
+    NSData *data = template ?: TMDefaultGalleryOptionsData();
+    if (!data.length) {
+        if (error) *error = TMError(7010, @"Could not serialize default galleryOptions for %@", folder.lastPathComponent);
+        return NO;
+    }
+    uid_t uid; gid_t gid;
+    TMGetOwner(contentsDir, &uid, &gid);
+    if (!TMWriteDataWithOwner(data, path, uid, gid, 0644)) {
+        if (error) *error = TMError(7011, @"Could not write galleryOptions in %@", folder.lastPathComponent);
+        return NO;
+    }
+    if (changed) *changed = YES;
+    NSLog(@"[tendiesd] galleryOptions written folder=%@ source=%@ bytes=%lu replaced=%d",
+          folder.lastPathComponent, template ? @"device" : @"embedded",
+          (unsigned long)data.length, existing != nil ? 1 : 0);
+    return YES;
+}
+
 /// Repairs a managed Collections descriptor into the shape PosterBoard expects
 /// on iOS 18: string userInfo id, no template suggestion metadata / snapshots /
 /// foreign-device supplements, versions/1, classic LayeredAnimation content
-/// version, or a full legacy conversion of iOS 26 Marble/Lavender templates.
+/// version, galleryOptions contents marker, or a full legacy conversion of
+/// iOS 26 Marble/Lavender templates.
 - (BOOL)normalizeCollectionsDescriptorAtPath:(NSString *)folder
                                  displayName:(NSString *)displayName
                          fallbackScreenClass:(NSString *)fallbackScreenClass
+                              extensionsRoot:(NSString *)extRoot
                                      changed:(BOOL *)changed
                                        error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1366,6 +1493,18 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         NSString *versionDir = [versionsDir stringByAppendingPathComponent:versionName];
         NSString *contentsDir = [versionDir stringByAppendingPathComponent:@"contents"];
         if (!TMIsDirectory(contentsDir)) continue;
+
+        BOOL galleryChanged = NO;
+        NSError *galleryErr = nil;
+        if (![self ensureGalleryOptionsInContents:contentsDir
+                               descriptorFolder:folder
+                                 extensionsRoot:extRoot
+                                        changed:&galleryChanged
+                                          error:&galleryErr]) {
+            if (error) *error = galleryErr ?: TMError(7012, @"Could not ensure galleryOptions in %@", folder.lastPathComponent);
+            return NO;
+        }
+        if (galleryChanged) didChange = YES;
 
         for (NSString *bundlePath in TMWallpaperBundlesInContents(contentsDir)) {
             NSString *wpPath = [bundlePath stringByAppendingPathComponent:kMarkerWallpaper];
@@ -1725,8 +1864,11 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 /// template conversion). Schema 8 repairs converted Marble/Lavender and
 /// single-plane LayeredAnimation descriptors by synthesizing the Floating
 /// plane, adding standard CA state blocks, and correcting appearance/index
-/// metadata. Any failure leaves the schema at the last completed stage so the
-/// next request retries.
+/// metadata. Schema 9 adds the Collections contents
+/// `com.apple.posterkit.provider.contents.galleryOptions` archive copied from
+/// a stock descriptor (embedded fallback) and refreshes PosterBoard. Any
+/// failure leaves the schema at the last completed stage so the next request
+/// retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -1918,7 +2060,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     }
     NSUInteger normalized = 0;
     BOOL normalizeFailed = NO;
-    if (schema < 8) {
+    if (schema < 9) {
         for (NSUInteger i = 0; i < updatedManifest.count; i++) {
             id obj = updatedManifest[i];
             if (![obj isKindOfClass:NSDictionary.class]) continue;
@@ -1944,6 +2086,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                 if (![self normalizeCollectionsDescriptorAtPath:path
                                                      displayName:recordName ?: @"Wallpaper"
                                              fallbackScreenClass:screenClass
+                                                  extensionsRoot:extRoot
                                                          changed:&didChange
                                                            error:&normErr]) {
                     NSLog(@"[tendiesd] Collections normalization failed ext=%@ folder=%@ error=%@",
@@ -1960,11 +2103,12 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             }
         }
         if (normalizeFailed) {
-            if (![self saveManifest:updatedManifest version:7]) {
-                NSLog(@"[tendiesd] could not save intermediate schema 7 manifest");
+            NSInteger retrySchema = MAX(schema, (NSInteger)7);
+            if (![self saveManifest:updatedManifest version:retrySchema]) {
+                NSLog(@"[tendiesd] could not save intermediate schema %ld manifest", (long)retrySchema);
             }
-            NSLog(@"[tendiesd] Collections normalization incomplete; keeping manifest schema at 7 for retry (normalized=%lu)",
-                  (unsigned long)normalized);
+            NSLog(@"[tendiesd] Collections normalization incomplete; keeping manifest schema at %ld for retry (normalized=%lu)",
+                  (long)retrySchema, (unsigned long)normalized);
             if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
             return;
         }
@@ -2122,6 +2266,141 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     return killed;
 }
 
+static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUInteger maxChars);
+
+static NSString *TMQuoteSQLIdentifier(NSString *name) {
+    return [NSString stringWithFormat:@"\"%@\"", [name stringByReplacingOccurrencesOfString:@"\"" withString:@"\"\""]];
+}
+
+static NSString *TMSQLiteCellText(sqlite3_stmt *stmt, int col) {
+    switch (sqlite3_column_type(stmt, col)) {
+        case SQLITE_NULL:
+            return @"NULL";
+        case SQLITE_INTEGER:
+            return [NSString stringWithFormat:@"%lld", sqlite3_column_int64(stmt, col)];
+        case SQLITE_FLOAT:
+            return [NSString stringWithFormat:@"%g", sqlite3_column_double(stmt, col)];
+        case SQLITE_BLOB:
+            return [NSString stringWithFormat:@"[blob %d bytes]", sqlite3_column_bytes(stmt, col)];
+        case SQLITE_TEXT: {
+            const unsigned char *bytes = sqlite3_column_text(stmt, col);
+            int len = sqlite3_column_bytes(stmt, col);
+            if (!bytes || len <= 0) return @"";
+            NSString *value = [[NSString alloc] initWithBytes:bytes length:(NSUInteger)len encoding:NSUTF8StringEncoding];
+            return value ?: @"(invalid utf8)";
+        }
+    }
+    return @"?";
+}
+
+static NSString *TMSQLiteQueryText(sqlite3 *db, NSString *sql, NSUInteger maxRows) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql.UTF8String, -1, &stmt, NULL) != SQLITE_OK || !stmt) {
+        NSString *message = [NSString stringWithFormat:@"(query error: %s)", sqlite3_errmsg(db)];
+        if (stmt) sqlite3_finalize(stmt);
+        return message;
+    }
+    int cols = sqlite3_column_count(stmt);
+    NSMutableArray<NSString *> *header = [NSMutableArray array];
+    for (int c = 0; c < cols; c++) {
+        const char *name = sqlite3_column_name(stmt, c);
+        [header addObject:name ? [NSString stringWithUTF8String:name] : @"?"];
+    }
+    NSMutableString *out = [NSMutableString stringWithString:[header componentsJoinedByString:@" | "]];
+    NSUInteger rows = 0;
+    BOOL more = NO;
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        if (rows >= maxRows) { more = YES; break; }
+        NSMutableArray<NSString *> *cells = [NSMutableArray arrayWithCapacity:(NSUInteger)cols];
+        for (int c = 0; c < cols; c++) [cells addObject:TMSQLiteCellText(stmt, c)];
+        [out appendFormat:@"\n%@", [cells componentsJoinedByString:@" | "]];
+        rows++;
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) {
+        [out appendFormat:@"\n(step error: %s)", sqlite3_errmsg(db)];
+    }
+    if (more) [out appendFormat:@"\n(+ more rows)"];
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+static NSDictionary *TMSQLiteSnapshot(NSString *dbPath) {
+    if (dbPath.length == 0) {
+        return @{ @"ok": @NO, @"exists": @NO, @"path": @"(not found)", @"text": @"(PosterBoard database not found)" };
+    }
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:dbPath error:nil];
+    if (!attrs || ![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+        return @{ @"ok": @NO, @"exists": @NO, @"path": dbPath, @"text": @"(PosterBoard database not found)" };
+    }
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open_v2(dbPath.fileSystemRepresentation, &db,
+                             SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL);
+    if (rc != SQLITE_OK || !db) {
+        NSString *message = db ? [NSString stringWithUTF8String:sqlite3_errmsg(db)] : @"open failed";
+        if (db) sqlite3_close(db);
+        NSString *text = [NSString stringWithFormat:@"(sqlite open failed: %@)", message ?: @"?"];
+        return @{ @"ok": @NO, @"exists": @YES, @"path": dbPath, @"text": text, @"error": message ?: @"open failed" };
+    }
+    sqlite3_busy_timeout(db, 1500);
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"path=%@\nbytes=%llu\n", dbPath, [attrs[NSFileSize] unsignedLongLongValue]];
+    for (NSString *suffix in @[ @"-wal", @"-shm" ]) {
+        NSString *side = [dbPath stringByAppendingString:suffix];
+        NSDictionary *sideAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:side error:nil];
+        [text appendFormat:@"%@=%@\n", suffix, sideAttrs ? [NSString stringWithFormat:@"%llu bytes", [sideAttrs[NSFileSize] unsignedLongLongValue]] : @"missing"];
+    }
+
+    NSMutableArray<NSString *> *tables = [NSMutableArray array];
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *name = sqlite3_column_text(stmt, 0);
+            if (name && tables.count < 48) [tables addObject:[NSString stringWithUTF8String:(const char *)name] ?: @"?"];
+        }
+    }
+    if (stmt) sqlite3_finalize(stmt);
+
+    NSInteger posterCount = -1;
+    for (NSString *table in tables) {
+        NSString *countSql = [NSString stringWithFormat:@"SELECT COUNT(*) FROM %@", TMQuoteSQLIdentifier(table)];
+        sqlite3_stmt *countStmt = NULL;
+        NSInteger count = -1;
+        if (sqlite3_prepare_v2(db, countSql.UTF8String, -1, &countStmt, NULL) == SQLITE_OK) {
+            if (sqlite3_step(countStmt) == SQLITE_ROW) count = (NSInteger)sqlite3_column_int64(countStmt, 0);
+        }
+        if (countStmt) sqlite3_finalize(countStmt);
+        [text appendFormat:@"table %@: rows=%@\n", table, count >= 0 ? [NSString stringWithFormat:@"%ld", (long)count] : @"(error)"];
+        if ([table isEqualToString:@"poster"]) posterCount = count;
+        NSString *sampleSQL = nil;
+        if ([table isEqualToString:@"poster"]) {
+            sampleSQL = @"SELECT posterId, UUID, providerId FROM poster ORDER BY posterId LIMIT 48";
+        } else if ([table isEqualToString:@"posterAttributes"]) {
+            sampleSQL = @"SELECT posterUUID, roleId, attributeIdentifier, length(attributePayload) FROM posterAttributes ORDER BY rowid LIMIT 64";
+        } else if ([table isEqualToString:@"posterRoleMembership"]) {
+            sampleSQL = @"SELECT posterUUID, roleId, roleSortKey FROM posterRoleMembership ORDER BY rowid LIMIT 64";
+        }
+        if (sampleSQL) {
+            NSString *sample = TMSQLiteQueryText(db, sampleSQL, 64);
+            for (NSString *line in [sample componentsSeparatedByString:@"\n"]) {
+                [text appendFormat:@"  %@\n", line];
+            }
+        }
+    }
+    if (tables.count == 0) [text appendString:@"tables: (none)\n"];
+    [text appendFormat:@"posterRows=%ld\n", (long)posterCount];
+    sqlite3_close(db);
+    return @{
+        @"ok": @YES,
+        @"exists": @YES,
+        @"path": dbPath,
+        @"bytes": attrs[NSFileSize] ?: @0,
+        @"tableCount": @(tables.count),
+        @"posterRows": @(posterCount),
+        @"text": text
+    };
+}
+
 #pragma mark - Status
 
 - (NSDictionary *)opStatus {
@@ -2147,6 +2426,317 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     };
 }
 
+- (NSString *)posterBoardDatabasePathInContainer:(NSString *)container {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+    if (!TMIsDirectory(root)) return nil;
+    NSString *dbName = @"PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3";
+    NSString *direct = [root stringByAppendingPathComponent:dbName];
+    if ([fm fileExistsAtPath:direct]) return direct;
+    NSArray<NSString *> *subdirs = [[fm contentsOfDirectoryAtPath:root error:nil]
+                                    sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    for (NSString *name in subdirs) {
+        if ([name hasPrefix:@"."] || !TMIsSafeComponent(name)) continue;
+        NSString *candidate = [[root stringByAppendingPathComponent:name] stringByAppendingPathComponent:dbName];
+        if ([fm fileExistsAtPath:candidate]) return candidate;
+    }
+    return nil;
+}
+
+- (NSDictionary *)galleryCacheSnapshotForContainer:(NSString *)container {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *store = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+    NSMutableArray<NSString *> *cachePaths = [NSMutableArray array];
+    if (TMIsDirectory(store)) {
+        NSString *rootCache = [store stringByAppendingPathComponent:@"GalleryCache"];
+        if (TMIsDirectory(rootCache)) [cachePaths addObject:rootCache];
+        for (NSString *name in TMNumericSubdirectories(store)) {
+            NSString *cache = [[store stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"GalleryCache"];
+            if (TMIsDirectory(cache)) [cachePaths addObject:cache];
+        }
+    }
+    NSMutableArray<NSDictionary *> *caches = [NSMutableArray array];
+    NSMutableString *text = [NSMutableString string];
+    NSUInteger totalEntries = 0;
+    for (NSString *cache in cachePaths) {
+        NSArray<NSString *> *children = [[fm contentsOfDirectoryAtPath:cache error:nil]
+                                         sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        totalEntries += children.count;
+        NSUInteger shown = MIN(children.count, (NSUInteger)64);
+        NSArray<NSString *> *names = shown ? [children subarrayWithRange:NSMakeRange(0, shown)] : @[];
+        [caches addObject:@{
+            @"path": cache,
+            @"entries": @(children.count),
+            @"names": names
+        }];
+        [text appendFormat:@"%@: entries=%lu names=[%@]\n", cache, (unsigned long)children.count,
+         TMShortList(names, 64, 1600)];
+    }
+    if (cachePaths.count == 0) [text appendString:@"(no GalleryCache directories)\n"];
+    return @{ @"ok": @YES, @"totalEntries": @(totalEntries), @"caches": caches, @"text": text };
+}
+
+/// Full diagnostic dump of a managed descriptor: contents markers, userInfo,
+/// Wallpaper.plist fields/assets/variants, CA index and main.caml health.
+- (NSDictionary *)inspectDescriptorAtPath:(NSString *)path {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    void (^warn)(NSString *) = ^(NSString *message) {
+        if (message.length && ![warnings containsObject:message]) [warnings addObject:message];
+    };
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+
+    NSString *rawID = [NSString stringWithContentsOfFile:[path stringByAppendingPathComponent:kMarkerDescriptorID]
+                                                encoding:NSUTF8StringEncoding error:nil];
+    NSString *descID = rawID ? [rawID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+    [lines addObject:[NSString stringWithFormat:@"descriptor id=%@ size=%llu", descID.length ? descID : @"(missing)", TMDirectorySize(path)]];
+    if (descID.length == 0) warn(@"missing descriptor identifier");
+
+    NSString *targetClass = [self resolvedScreenClassForRequest:@{} updateCache:NO];
+    NSString *deviceModel = [self resolvedDeviceModelForRequest:@{} updateCache:NO];
+    NSString *versionsDir = [path stringByAppendingPathComponent:@"versions"];
+    NSArray<NSString *> *rawVersions = [[fm contentsOfDirectoryAtPath:versionsDir error:nil]
+                                        sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSMutableArray<NSString *> *versions = [NSMutableArray array];
+    for (NSString *version in rawVersions) {
+        if ([version hasPrefix:@"."] || !TMIsSafeComponent(version)) continue;
+        if (TMIsDirectory([versionsDir stringByAppendingPathComponent:version])) [versions addObject:version];
+    }
+    if (versions.count == 0) {
+        warn(@"missing versions directory or version folders");
+        [lines addObject:@"versions: (none)"];
+    }
+    for (NSString *version in versions) {
+        NSString *versionDir = [versionsDir stringByAppendingPathComponent:version];
+        NSString *contentsDir = [versionDir stringByAppendingPathComponent:@"contents"];
+        [lines addObject:[NSString stringWithFormat:@"version %@: contents=%@", version, TMIsDirectory(contentsDir) ? @"present" : @"MISSING"]];
+        if (!TMIsDirectory(contentsDir)) {
+            warn([NSString stringWithFormat:@"v%@ missing contents directory", version]);
+            continue;
+        }
+        NSArray<NSString *> *contentsNames = [[fm contentsOfDirectoryAtPath:contentsDir error:nil]
+                                              sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        NSMutableArray<NSString *> *contentList = [NSMutableArray array];
+        for (NSString *name in contentsNames) {
+            if ([name isEqualToString:@".DS_Store"]) continue;
+            [contentList addObject:name];
+        }
+        [lines addObject:[NSString stringWithFormat:@"  contents: [%@]", TMShortList(contentList, 24, 700)]];
+
+        NSString *galleryPath = [contentsDir stringByAppendingPathComponent:kMarkerGalleryOptions];
+        NSData *galleryData = [NSData dataWithContentsOfFile:galleryPath];
+        if (!galleryData) {
+            warn([NSString stringWithFormat:@"v%@ missing %@", version, kMarkerGalleryOptions]);
+            [lines addObject:@"  galleryOptions: MISSING"];
+        } else if (!TMIsValidGalleryOptionsData(galleryData)) {
+            warn([NSString stringWithFormat:@"v%@ invalid galleryOptions archive", version]);
+            [lines addObject:[NSString stringWithFormat:@"  galleryOptions: INVALID bytes=%lu", (unsigned long)galleryData.length]];
+        } else {
+            id gallery = [NSPropertyListSerialization propertyListWithData:galleryData
+                                                                   options:NSPropertyListImmutable
+                                                                    format:NULL error:nil];
+            NSArray *objects = gallery[@"$objects"];
+            NSDictionary *opts = objects.count > 1 && [objects[1] isKindOfClass:NSDictionary.class] ? objects[1] : nil;
+            id displayKey = [opts[@"displayNameLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"displayNameLocalizationKey"][@"CF$UID"] : nil;
+            id descKey = [opts[@"descriptiveTextLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"descriptiveTextLocalizationKey"][@"CF$UID"] : nil;
+            id spokenKey = [opts[@"spokenNameLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"spokenNameLocalizationKey"][@"CF$UID"] : nil;
+            [lines addObject:[NSString stringWithFormat:
+                @"  galleryOptions: valid bytes=%lu displayKey=%@ descriptiveKey=%@ spokenKey=%@ landscapeSuggest=%@ eligibleMadeForFocus=%@ shuffle=%@",
+                (unsigned long)galleryData.length, TMDescribePlistValue(displayKey), TMDescribePlistValue(descKey),
+                TMDescribePlistValue(spokenKey), TMDescribePlistValue(opts[@"allowsSystemSuggestedComplicationsInLandscape"]),
+                TMDescribePlistValue(opts[@"onlyEligibleForMadeForFocusSection"]), TMDescribePlistValue(opts[@"shouldShowAsShuffleStack"])]];
+        }
+
+        NSString *userInfoPath = [contentsDir stringByAppendingPathComponent:kMarkerUserInfo];
+        id uiObj = TMReadPlist(userInfoPath);
+        if (![uiObj isKindOfClass:NSDictionary.class]) {
+            warn([NSString stringWithFormat:@"v%@ missing or invalid userInfo", version]);
+            [lines addObject:@"  userInfo: MISSING"];
+        } else {
+            NSDictionary *ui = uiObj;
+            id uiID = ui[@"wallpaperRepresentingIdentifier"];
+            id uiFile = ui[@"wallpaperRepresentingFileName"];
+            [lines addObject:[NSString stringWithFormat:@"  userInfo: id=%@ file=%@ overridesBytes=%lu",
+                              TMDescribePlistValue(uiID), TMDescribePlistValue(uiFile),
+                              [ui[@"posterEnvironmentOverrides"] isKindOfClass:NSData.class]
+                                  ? (unsigned long)[ui[@"posterEnvironmentOverrides"] length] : 0UL]];
+            if (![uiID isKindOfClass:NSString.class]) {
+                warn([NSString stringWithFormat:@"v%@ userInfo id is not a string", version]);
+            } else if (descID.length && ![uiID isEqualToString:descID]) {
+                warn([NSString stringWithFormat:@"v%@ userInfo id %@ != descriptor id %@", version, uiID, descID]);
+            }
+        }
+
+        NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contentsDir);
+        if (bundles.count == 0) warn([NSString stringWithFormat:@"v%@ has no .wallpaper bundle", version]);
+        for (NSString *bundle in bundles) {
+            NSString *bundleName = bundle.lastPathComponent;
+            [lines addObject:[NSString stringWithFormat:@"  wallpaper %@", bundleName]];
+            id wpObj = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+            if (![wpObj isKindOfClass:NSDictionary.class]) {
+                warn([NSString stringWithFormat:@"v%@/%@ missing or invalid Wallpaper.plist", version, bundleName]);
+                [lines addObject:@"    Wallpaper.plist: MISSING/INVALID"];
+                continue;
+            }
+            NSDictionary *wp = wpObj;
+            [lines addObject:[NSString stringWithFormat:
+                @"    fields: name=%@ version=%@ contentVersion=%@ family=%@ identifier=%@ logicalScreenClass=%@ appearanceAware=%@ preferredProminentColor=%@ productTypes=%@ wantsDeviceMotion=%@",
+                TMDescribePlistValue(wp[@"name"]), TMDescribePlistValue(wp[@"version"]),
+                TMDescribePlistValue(wp[@"contentVersion"]), TMDescribePlistValue(wp[@"family"]),
+                TMDescribePlistValue(wp[@"identifier"]), TMDescribePlistValue(wp[@"logicalScreenClass"]),
+                TMDescribePlistValue(wp[@"appearanceAware"]), TMDescribePlistValue(wp[@"preferredProminentColor"]),
+                TMShortList([wp[@"productTypes"] isKindOfClass:NSArray.class] ? wp[@"productTypes"] : @[], 12, 240),
+                TMDescribePlistValue(wp[@"wantsDeviceMotion"])]];
+            NSString *wpClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] ? wp[@"logicalScreenClass"] : nil;
+            if (targetClass.length && wpClass.length && ![wpClass isEqualToString:targetClass]) {
+                warn([NSString stringWithFormat:@"v%@/%@ logicalScreenClass %@ != device %@", version, bundleName, wpClass, targetClass]);
+            }
+            NSArray *pts = [wp[@"productTypes"] isKindOfClass:NSArray.class] ? wp[@"productTypes"] : nil;
+            if (deviceModel.length && pts.count && ![pts containsObject:deviceModel]) {
+                warn([NSString stringWithFormat:@"v%@/%@ productTypes missing device %@", version, bundleName, deviceModel]);
+            }
+
+            id assetsObj = wp[@"assets"];
+            if (![assetsObj isKindOfClass:NSDictionary.class]) {
+                warn([NSString stringWithFormat:@"v%@/%@ assets missing", version, bundleName]);
+            } else {
+                NSDictionary *assets = assetsObj;
+                for (id groupKey in [assets.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                    id groupObj = assets[groupKey];
+                    if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+                    NSDictionary *group = groupObj;
+                    for (id variantKey in [group.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+                        id variantObj = group[variantKey];
+                        if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+                        NSDictionary *variant = variantObj;
+                        NSMutableArray<NSString *> *refs = [NSMutableArray array];
+                        for (NSString *refKey in @[ @"assetFileName", @"backgroundAnimationFileName",
+                                                    @"floatingAnimationFileNameKey", @"floatingAnimationFileName",
+                                                    @"foregroundAnimationFileNameKey", @"foregroundAnimationFileName" ]) {
+                            id refVal = variant[refKey];
+                            if (![refVal isKindOfClass:NSString.class]) continue;
+                            NSString *ref = refVal;
+                            BOOL exists = TMIsSafeComponent(ref) &&
+                                          TMIsDirectory([bundle stringByAppendingPathComponent:ref]);
+                            [refs addObject:[NSString stringWithFormat:@"%@=%@(%@)", refKey, ref, exists ? @"present" : @"MISSING"]];
+                            if (!exists) {
+                                warn([NSString stringWithFormat:@"v%@/%@ %@/%@ %@ points to missing %@",
+                                      version, bundleName, groupKey, variantKey, refKey, ref]);
+                            }
+                        }
+                        NSString *variantType = [variant[@"type"] isKindOfClass:NSString.class] ? variant[@"type"] : nil;
+                        NSString *bundleRef = [variant[@"assetFileName"] isKindOfClass:NSString.class] ? variant[@"assetFileName"] : nil;
+                        if ([variantType isEqualToString:@"ParameterizedCA"] || bundleRef.length ||
+                            [wp[@"family"] isEqualToString:@"Marble"] || [wp[@"family"] isEqualToString:@"Lavender"]) {
+                            warn([NSString stringWithFormat:@"v%@/%@ contains unconverted template shape family=%@ type=%@ assetFileName=%@",
+                                  version, bundleName, TMDescribePlistValue(wp[@"family"]),
+                                  TMDescribePlistValue(variantType), TMDescribePlistValue(bundleRef)]);
+                        }
+                        if ([variantType isEqualToString:@"LayeredAnimation"]) {
+                            id bgRef = variant[@"backgroundAnimationFileName"];
+                            if (![bgRef isKindOfClass:NSString.class] || ![bgRef length]) {
+                                warn([NSString stringWithFormat:@"v%@/%@ %@/%@ LayeredAnimation missing backgroundAnimationFileName",
+                                      version, bundleName, groupKey, variantKey]);
+                            }
+                            id floatingRef = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+                            if (![floatingRef isKindOfClass:NSString.class] || ![floatingRef length]) {
+                                warn([NSString stringWithFormat:@"v%@/%@ %@/%@ LayeredAnimation missing floating plane reference",
+                                      version, bundleName, groupKey, variantKey]);
+                            }
+                        }
+                        [lines addObject:[NSString stringWithFormat:
+                            @"    asset %@/%@: type=%@ name=%@ identifier=%@ refs=[%@]",
+                            TMDescribePlistValue(groupKey), TMDescribePlistValue(variantKey),
+                            TMDescribePlistValue(variantType), TMDescribePlistValue(variant[@"name"]),
+                            TMDescribePlistValue(variant[@"identifier"]),
+                            refs.count ? [refs componentsJoinedByString:@", "] : @"(none)"]];
+                    }
+                }
+            }
+
+            NSArray<NSString *> *children = [[fm contentsOfDirectoryAtPath:bundle error:nil]
+                                             sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+            NSUInteger caCount = 0;
+            for (NSString *child in children) {
+                if (![child hasSuffix:@".ca"]) continue;
+                NSString *caDir = [bundle stringByAppendingPathComponent:child];
+                if (!TMIsDirectory(caDir)) continue;
+                caCount++;
+                NSString *indexPath = [caDir stringByAppendingPathComponent:@"index.xml"];
+                NSString *mainPath = [caDir stringByAppendingPathComponent:@"main.caml"];
+                BOOL hasIndex = [fm fileExistsAtPath:indexPath];
+                BOOL hasMain = [fm fileExistsAtPath:mainPath];
+                NSString *indexSummary = @"MISSING";
+                if (!hasIndex) {
+                    warn([NSString stringWithFormat:@"v%@/%@/%@ missing index.xml", version, bundleName, child]);
+                } else {
+                    id indexObj = TMReadPlist(indexPath);
+                    if (![indexObj isKindOfClass:NSDictionary.class]) {
+                        warn([NSString stringWithFormat:@"v%@/%@/%@ invalid index.xml", version, bundleName, child]);
+                        indexSummary = @"INVALID";
+                    } else {
+                        NSDictionary *index = indexObj;
+                        id w = index[@"documentWidth"];
+                        id h = index[@"documentHeight"];
+                        BOOL dims = [w isKindOfClass:NSNumber.class] && [w doubleValue] > 0 &&
+                                    [h isKindOfClass:NSNumber.class] && [h doubleValue] > 0;
+                        if (!dims) warn([NSString stringWithFormat:@"v%@/%@/%@ index missing document dimensions", version, bundleName, child]);
+                        if (![index[@"rootDocument"] isKindOfClass:NSString.class]) {
+                            warn([NSString stringWithFormat:@"v%@/%@/%@ index missing rootDocument", version, bundleName, child]);
+                        }
+                        if (index[@"scalesToFitInPlayer"] == nil || index[@"unitsInPixelsInPlayer"] == nil) {
+                            warn([NSString stringWithFormat:@"v%@/%@/%@ index missing player scaling keys", version, bundleName, child]);
+                        }
+                        id manifestName = index[@"assetManifest"];
+                        if ([manifestName isKindOfClass:NSString.class] && TMIsSafeComponent(manifestName) &&
+                            ![fm fileExistsAtPath:[caDir stringByAppendingPathComponent:manifestName]]) {
+                            warn([NSString stringWithFormat:@"v%@/%@/%@ assetManifest %@ missing on disk", version, bundleName, child, manifestName]);
+                        }
+                        id published = index[@"publishedObjectNames"];
+                        indexSummary = [NSString stringWithFormat:
+                            @"w=%@ h=%@ root=%@ manifest=%@ scales=%@ unitsPixels=%@ published=%lu",
+                            TMDescribePlistValue(w), TMDescribePlistValue(h),
+                            TMDescribePlistValue(index[@"rootDocument"]), TMDescribePlistValue(manifestName),
+                            TMDescribePlistValue(index[@"scalesToFitInPlayer"]),
+                            TMDescribePlistValue(index[@"unitsInPixelsInPlayer"]),
+                            [published isKindOfClass:NSArray.class] ? (unsigned long)[published count] : 0UL];
+                    }
+                }
+                NSString *mainSummary = @"MISSING";
+                if (!hasMain) {
+                    warn([NSString stringWithFormat:@"v%@/%@/%@ missing main.caml", version, bundleName, child]);
+                } else {
+                    NSDictionary *mainAttrs = [fm attributesOfItemAtPath:mainPath error:nil];
+                    unsigned long long mainSize = [mainAttrs[NSFileSize] unsignedLongLongValue];
+                    NSData *mainData = [NSData dataWithContentsOfFile:mainPath options:NSDataReadingMappedIfSafe error:nil];
+                    NSString *mainText = nil;
+                    if (mainData.length > 0 && mainData.length <= 32 * 1024 * 1024) {
+                        mainText = [[NSString alloc] initWithData:mainData encoding:NSUTF8StringEncoding];
+                    }
+                    if (mainSize == 0 || (mainText.length == 0 && mainData.length > 0)) {
+                        warn([NSString stringWithFormat:@"v%@/%@/%@ main.caml empty or unreadable", version, bundleName, child]);
+                    }
+                    if (mainText.length) {
+                        BOOL hasStates = [mainText rangeOfString:@"<states"].location != NSNotFound;
+                        BOOL hasTransitions = [mainText rangeOfString:@"<stateTransitions"].location != NSNotFound;
+                        BOOL hasLayer = [mainText rangeOfString:@"<CALayer"].location != NSNotFound;
+                        if (!hasStates) warn([NSString stringWithFormat:@"v%@/%@/%@ main.caml missing <states>", version, bundleName, child]);
+                        if (!hasTransitions) warn([NSString stringWithFormat:@"v%@/%@/%@ main.caml missing <stateTransitions>", version, bundleName, child]);
+                        if (!hasLayer) warn([NSString stringWithFormat:@"v%@/%@/%@ main.caml missing CALayer", version, bundleName, child]);
+                        mainSummary = [NSString stringWithFormat:@"bytes=%llu states=%d transitions=%d layers=%d",
+                                       mainSize, hasStates, hasTransitions, hasLayer];
+                    } else {
+                        mainSummary = [NSString stringWithFormat:@"bytes=%llu unreadable", mainSize];
+                    }
+                }
+                [lines addObject:[NSString stringWithFormat:@"    ca %@: index[%@] main[%@]", child, indexSummary, mainSummary]];
+            }
+            if (caCount == 0) warn([NSString stringWithFormat:@"v%@/%@ has no .ca plane directory", version, bundleName]);
+        }
+    }
+    return @{ @"warnings": warnings, @"text": [lines componentsJoinedByString:@"\n"] };
+}
+
 - (NSDictionary *)opDiagnostics {
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
@@ -2166,10 +2756,27 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     NSMutableArray *manifest = [self loadManifest];
     NSUInteger manifestEntries = 0;
     NSUInteger liveManagedEntries = 0;
+    NSMutableArray<NSString *> *healthWarnings = [NSMutableArray array];
+    void (^addWarning)(NSString *) = ^(NSString *message) {
+        if (message.length && ![healthWarnings containsObject:message] && healthWarnings.count < 400) {
+            [healthWarnings addObject:message];
+        }
+    };
+    NSInteger schema = [self manifestSchemaVersion];
+    if (schema < kCurrentManifestSchema) {
+        addWarning([NSString stringWithFormat:@"manifest schema is %ld (expected %ld); migration incomplete",
+                    (long)schema, (long)kCurrentManifestSchema]);
+    }
+    if (!container) {
+        addWarning([@"PosterBoard container not found" stringByAppendingString:
+                    err ? [@": " stringByAppendingString:TMExtractErrorMessage(err)] : @""]);
+    }
     NSString *extRoot = container ? [self extensionsRootForContainer:container] : nil;
     if (container) {
         resp[@"extensionsRoot"] = extRoot;
-        resp[@"extensionsRootExists"] = @(TMIsDirectory(extRoot));
+        BOOL extRootExists = TMIsDirectory(extRoot);
+        resp[@"extensionsRootExists"] = @(extRootExists);
+        if (!extRootExists) addWarning(@"PosterBoard extensions directory is missing");
 
         NSFileManager *fm = NSFileManager.defaultManager;
         NSMutableArray<NSDictionary *> *extensionSummaries = [NSMutableArray array];
@@ -2219,12 +2826,39 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
                 NSString *path = [[[extRoot stringByAppendingPathComponent:ext]
                                    stringByAppendingPathComponent:@"descriptors"]
                                   stringByAppendingPathComponent:folder];
-                if (TMIsDirectory(path)) liveManagedEntries++;
+                if (TMIsDirectory(path)) {
+                    liveManagedEntries++;
+                    NSDictionary *inspection = [self inspectDescriptorAtPath:path];
+                    NSArray<NSString *> *descriptorWarnings = [inspection[@"warnings"] isKindOfClass:NSArray.class]
+                        ? inspection[@"warnings"] : @[];
+                    for (NSString *warning in descriptorWarnings) {
+                        addWarning([NSString stringWithFormat:@"%@/%@: %@", ext, folder, warning]);
+                    }
+                } else {
+                    addWarning([NSString stringWithFormat:@"managed entry %@/%@ missing on disk", ext, folder]);
+                }
             }
         }
         resp[@"prefsContainer"] = TMPreferenceSummary(
             [[container stringByAppendingPathComponent:@"Library/Preferences"]
              stringByAppendingPathComponent:@"com.apple.PosterBoard.unprotectedUserDefaults.plist"]);
+
+        NSString *dbPath = [self posterBoardDatabasePathInContainer:container];
+        NSDictionary *sqlite = TMSQLiteSnapshot(dbPath);
+        resp[@"sqlite"] = sqlite;
+        if (![sqlite[@"ok"] boolValue]) {
+            addWarning(sqlite[@"text"] ?: @"PosterBoard SQLite database unavailable");
+        } else if ([sqlite[@"posterRows"] integerValue] < 0) {
+            addWarning(@"PosterBoard SQLite poster table could not be queried");
+        } else if ([sqlite[@"posterRows"] integerValue] == 0) {
+            addWarning(@"PosterBoard SQLite database has 0 poster rows");
+        }
+        NSDictionary *galleryCache = [self galleryCacheSnapshotForContainer:container];
+        resp[@"galleryCache"] = galleryCache;
+        if ([galleryCache[@"totalEntries"] unsignedIntegerValue] > 0) {
+            addWarning([NSString stringWithFormat:@"GalleryCache still has %@ entries",
+                        galleryCache[@"totalEntries"]]);
+        }
     }
     resp[@"prefsGlobal"] = TMPreferenceSummary(
         @"/var/mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist");
@@ -2232,6 +2866,7 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     resp[@"manifestEntries"] = @(manifestEntries);
     resp[@"liveManagedEntries"] = @(liveManagedEntries);
     resp[@"missingManagedEntries"] = @(manifestEntries - MIN(manifestEntries, liveManagedEntries));
+    resp[@"healthWarnings"] = healthWarnings;
     return resp;
 }
 
@@ -2398,10 +3033,12 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     NSString *appDevice = TMTrimmedRequestString(request, @"appDevice") ?: @"?";
     NSString *appScreen = TMTrimmedRequestString(request, @"appScreen") ?: @"?";
     NSString *appScreenClass = TMTrimmedRequestString(request, @"screenClass") ?: @"?";
+    NSString *reason = TMTrimmedRequestString(request, @"reason") ?: @"manual";
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     [lines addObject:@"=== Tendies Manager log bundle ==="];
     [lines addObject:[@"generated: " stringByAppendingString:generated]];
+    [lines addObject:[@"reason: " stringByAppendingString:reason]];
     [lines addObject:[NSString stringWithFormat:@"app: %@ (%@) iOS=%@ device=%@ screen=%@ class=%@", appVersion, appBuild, appIOS, appDevice, appScreen, appScreenClass]];
     [lines addObject:[NSString stringWithFormat:@"daemon: %@ device: %@", TMDaemonVersion, TMDeviceSummary()]];
     [lines addObject:@""];
@@ -2444,8 +3081,26 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
                       [pg[@"resetProtections"] boolValue] ? @"yes" : @"no",
                       [pg[@"localeDidChange"] boolValue] ? @"yes" : @"no"]];
     [lines addObject:@""];
+    [lines addObject:@"--- Health warnings ---"];
+    NSArray<NSString *> *healthWarnings = [diag[@"healthWarnings"] isKindOfClass:NSArray.class]
+        ? diag[@"healthWarnings"] : @[];
+    if (healthWarnings.count == 0) {
+        [lines addObject:@"(none)"];
+    } else {
+        for (NSString *warning in healthWarnings) [lines addObject:[@"- " stringByAppendingString:warning]];
+    }
+    [lines addObject:@""];
     [lines addObject:@"--- Datastore ---"];
     [lines addObject:container ? [self datastoreSummaryForContainer:container] : @"(no container)"];
+    [lines addObject:@""];
+    [lines addObject:@"--- PosterBoard SQLite snapshot ---"];
+    NSDictionary *sqlite = [diag[@"sqlite"] isKindOfClass:NSDictionary.class] ? diag[@"sqlite"] : nil;
+    [lines addObject:[sqlite[@"text"] isKindOfClass:NSString.class] ? sqlite[@"text"] : @"(no SQLite snapshot)"];
+    [lines addObject:@""];
+    [lines addObject:@"--- GalleryCache ---"];
+    NSDictionary *galleryCache = [diag[@"galleryCache"] isKindOfClass:NSDictionary.class] ? diag[@"galleryCache"] : nil;
+    [lines addObject:[galleryCache[@"text"] isKindOfClass:NSString.class] ? galleryCache[@"text"] : @"(no GalleryCache snapshot)"];
+    [lines addObject:@""];
     [lines addObject:@"--- Installed manifest ---"];
 
     NSArray<NSDictionary *> *manifest = [self loadManifest];
@@ -2465,6 +3120,18 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
                               stringByAppendingPathComponent:folder];
             if (TMIsDirectory(path)) {
                 [lines addObject:[NSString stringWithFormat:@"  entry %@/%@: %@", ext, folder, [self descriptorDetailLineForPath:path]]];
+                NSDictionary *inspection = [self inspectDescriptorAtPath:path];
+                NSString *detail = [inspection[@"text"] isKindOfClass:NSString.class] ? inspection[@"text"] : nil;
+                if (detail.length) {
+                    for (NSString *detailLine in [detail componentsSeparatedByString:@"\n"]) {
+                        [lines addObject:[@"    " stringByAppendingString:detailLine]];
+                    }
+                }
+                NSArray<NSString *> *descriptorWarnings = [inspection[@"warnings"] isKindOfClass:NSArray.class]
+                    ? inspection[@"warnings"] : @[];
+                for (NSString *warning in descriptorWarnings) {
+                    [lines addObject:[NSString stringWithFormat:@"    ! %@", warning]];
+                }
             } else {
                 [lines addObject:[NSString stringWithFormat:@"  entry %@/%@: MISSING", ext, folder]];
             }
@@ -2497,7 +3164,21 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     [lines addObject:TMTailFile(@"/var/jb/var/log/tendiesd.log", (NSUInteger)(192 * 1024))];
 
     NSString *text = [lines componentsJoinedByString:@"\n"];
-    return @{ @"ok": @YES, @"text": text, @"generated": generated, @"version": TMDaemonVersion };
+    NSUInteger maxBundleBytes = 900 * 1024;
+    NSData *bundleData = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (bundleData.length > maxBundleBytes) {
+        NSData *cut = [bundleData subdataWithRange:NSMakeRange(0, maxBundleBytes)];
+        NSString *prefix = [[NSString alloc] initWithData:cut encoding:NSUTF8StringEncoding];
+        if (!prefix) {
+            NSUInteger cutLen = maxBundleBytes;
+            while (cutLen > 0 && ((const uint8_t *)bundleData.bytes)[cutLen] & 0xC0) cutLen--;
+            prefix = [[NSString alloc] initWithData:[bundleData subdataWithRange:NSMakeRange(0, cutLen)]
+                                           encoding:NSUTF8StringEncoding];
+        }
+        text = [NSString stringWithFormat:@"%@\n\n[log bundle truncated at %lu bytes; original %lu bytes]",
+                prefix.length ? prefix : @"", (unsigned long)maxBundleBytes, (unsigned long)bundleData.length];
+    }
+    return @{ @"ok": @YES, @"text": text, @"generated": generated, @"version": TMDaemonVersion, @"reason": reason };
 }
 
 #pragma mark - Install
@@ -2659,6 +3340,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if (![self normalizeCollectionsDescriptorAtPath:sourceFolder
                                                  displayName:displayName
                                          fallbackScreenClass:screenClass
+                                              extensionsRoot:extRoot
                                                      changed:&normalized
                                                        error:&normErr]) {
                 [failures addObject:[NSString stringWithFormat:@"Could not normalize Collections descriptor %@: %@",

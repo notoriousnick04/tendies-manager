@@ -1,37 +1,9 @@
 #import "TMWallpapersViewController.h"
 #import "TMClient.h"
 #import "TMCollectionsRefresh.h"
+#import "TMDiagnosticsReporter.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <sys/utsname.h>
-
-static NSString *const kTMPasteEndpoint = @"https://paste.rs/";
-static NSString *const kTMDpasteEndpoint = @"https://dpaste.com/api/v2/";
-
-static NSString *TMPercentEncode(NSString *string) {
-    static NSCharacterSet *allowed = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        allowed = [NSCharacterSet characterSetWithCharactersInString:
-                   @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
-    });
-    return [string stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
-}
-
-static NSError *TMUploadError(NSString *message) {
-    return [NSError errorWithDomain:@"TendiesManagerUploadErrorDomain"
-                               code:1
-                           userInfo:@{ NSLocalizedDescriptionKey: message }];
-}
-
-static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
-    NSString *trimmed = [body stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (trimmed.length == 0 || trimmed.length > 4096) return nil;
-    NSURLComponents *components = [NSURLComponents componentsWithString:trimmed];
-    if (![components.scheme isEqualToString:@"https"]) return nil;
-    if (![components.host isEqualToString:expectedHost]) return nil;
-    if (components.path.length <= 1) return nil;
-    return trimmed;
-}
 
 @interface TMWallpapersViewController () <UIDocumentPickerDelegate>
 
@@ -42,6 +14,8 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) BOOL refreshing;
+@property (nonatomic, assign) BOOL didAutoReportLaunch;
+@property (nonatomic, copy, nullable) NSString *lastAutoFailureReason;
 @property (nonatomic, copy, nullable) NSString *daemonError;
 
 @property (nonatomic, strong) UIBarButtonItem *addButton;
@@ -98,6 +72,18 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     [self installStatusHeader];
     [self buildHud];
     [self updateViewState];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(autoReportDidUpdate:)
+                                                 name:TMDiagnosticsReporterDidUpdateNotification
+                                               object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)autoReportDidUpdate:(NSNotification *)notification {
+    [self rebuildMenu];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -112,6 +98,10 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     [super viewDidAppear:animated];
     if (!self.busy) {
         [self reloadList];
+    }
+    if (!self.didAutoReportLaunch) {
+        self.didAutoReportLaunch = YES;
+        [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"launch"];
     }
 }
 
@@ -149,6 +139,12 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
                                         identifier:nil
                                            handler:^(UIAction *a) { [weakSelf sendLogsToDev]; }];
 
+    NSString *reportStatus = TMDiagnosticsReporter.sharedReporter.lastReportStatus ?: @"never";
+    UIAction *reportInfo = [UIAction actionWithTitle:[NSString stringWithFormat:@"Auto Report (%@)…", reportStatus]
+                                               image:[UIImage systemImageNamed:@"shield.lefthalf.filled"]
+                                          identifier:nil
+                                             handler:^(UIAction *a) { [weakSelf showAutoReportStatus]; }];
+
     UIAction *removeAll = [UIAction actionWithTitle:@"Remove All Installed…"
                                               image:[UIImage systemImageNamed:@"trash"]
                                          identifier:nil
@@ -167,7 +163,7 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
                                            handler:^(UIAction *a) { [weakSelf confirmRespring]; }];
 
     return [UIMenu menuWithTitle:@""
-                        children:@[ refresh, toggle, diagnostics, sendLogs, removeAll, refreshCollections, respring ]];
+                        children:@[ refresh, toggle, diagnostics, reportInfo, sendLogs, removeAll, refreshCollections, respring ]];
 }
 
 - (void)rebuildMenu {
@@ -206,12 +202,15 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
             self_.daemonError = err.localizedDescription;
             self_.managedItems = @[];
             self_.unmanagedItems = @[];
+            [self_ reportAutoFailureOnce:[NSString stringWithFormat:@"list-failure:%@", err.localizedDescription ?: @"error"]];
         } else if (![resp[@"ok"] boolValue]) {
             self_.daemonError = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"tendiesd returned an error.";
             self_.managedItems = @[];
             self_.unmanagedItems = @[];
+            [self_ reportAutoFailureOnce:[NSString stringWithFormat:@"list-failure:%@", self_.daemonError ?: @"error"]];
         } else {
             self_.daemonError = nil;
+            self_.lastAutoFailureReason = nil;
             self_.managedItems = [resp[@"items"] isKindOfClass:NSArray.class] ? resp[@"items"] : @[];
             self_.unmanagedItems = [resp[@"unmanaged"] isKindOfClass:NSArray.class] ? resp[@"unmanaged"] : @[];
             // If PosterBoard had nothing unmanaged and nothing managed, keep arrays empty.
@@ -222,6 +221,13 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
 }
 
 #pragma mark - State + empties
+
+- (void)reportAutoFailureOnce:(NSString *)reason {
+    if (reason.length == 0) return;
+    if ([self.lastAutoFailureReason isEqualToString:reason]) return;
+    self.lastAutoFailureReason = reason;
+    [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:reason];
+}
 
 - (void)updateViewState {
     BOOL hasManaged = self.managedItems.count > 0;
@@ -559,11 +565,13 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
         [self_ setBusy:NO text:nil];
         if (err) {
             [self_ showAlertWithTitle:@"Install Failed" message:err.localizedDescription];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"install-failure"];
             return;
         }
         if (![resp[@"ok"] boolValue]) {
             NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
             [self_ showAlertWithTitle:@"Install Failed" message:message];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"install-failure"];
             [self_ reloadList];
             return;
         }
@@ -579,6 +587,8 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
             [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
         }
         [self_ showAlertWithTitle:@"Installed" message:message offerRespring:YES];
+        [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:
+         [NSString stringWithFormat:@"install-success:%@", name]];
         [self_ reloadList];
     }];
 }
@@ -613,11 +623,13 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
         [self_ setBusy:NO text:nil];
         if (err) {
             [self_ showAlertWithTitle:@"Remove Failed" message:err.localizedDescription];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"remove-failure"];
             return;
         }
         if (![resp[@"ok"] boolValue]) {
             NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
             [self_ showAlertWithTitle:@"Remove Failed" message:message];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"remove-failure"];
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
@@ -626,6 +638,7 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
         if (errors.count > 0) {
             NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\n%@",
                                  removed, removed.integerValue == 1 ? @"" : @"s", [errors componentsJoinedByString:@"\n"]];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"remove-partial-failure"];
             [self_ showAlertWithTitle:@"Removed With Issues" message:message offerRespring:removed.integerValue > 0];
         } else {
             NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
@@ -665,6 +678,7 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
             NSString *message = err ? err.localizedDescription
                 : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.");
             [self_ showAlertWithTitle:@"Refresh Failed" message:message];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"refresh-failure"];
             return;
         }
         BOOL triggered = TMTriggerCollectionsRefresh();
@@ -691,11 +705,13 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
         [self_ setBusy:NO text:nil];
         if (err) {
             [self_ showAlertWithTitle:@"Reset Failed" message:err.localizedDescription];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"reset-failure"];
             return;
         }
         if (![resp[@"ok"] boolValue]) {
             NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
             [self_ showAlertWithTitle:@"Reset Failed" message:message];
+            [[TMDiagnosticsReporter sharedReporter] reportAutomaticallyWithReason:@"reset-failure"];
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
@@ -756,6 +772,36 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
                       [pg[@"resetProtections"] boolValue] ? @"yes" : @"no",
                       [pg[@"localeDidChange"] boolValue] ? @"yes" : @"no",
                       [pg[@"exists"] boolValue] ? @"found" : @"missing"]];
+
+    NSDictionary *sqlite = [resp[@"sqlite"] isKindOfClass:NSDictionary.class] ? resp[@"sqlite"] : @{};
+    if (sqlite.count) {
+        [lines addObject:[NSString stringWithFormat:@"SQLite: %@ · %@ tables · poster rows: %@",
+                          [sqlite[@"ok"] boolValue] ? @"ok" : @"unavailable",
+                          sqlite[@"tableCount"] ?: @0, sqlite[@"posterRows"] ?: @(-1)]];
+    }
+    NSDictionary *cache = [resp[@"galleryCache"] isKindOfClass:NSDictionary.class] ? resp[@"galleryCache"] : @{};
+    if (cache.count) {
+        [lines addObject:[NSString stringWithFormat:@"GalleryCache: %@ entries in %lu cache dirs",
+                          cache[@"totalEntries"] ?: @0,
+                          (unsigned long)([cache[@"caches"] isKindOfClass:NSArray.class]
+                                          ? [cache[@"caches"] count] : 0)]];
+    }
+    NSArray *warnings = [resp[@"healthWarnings"] isKindOfClass:NSArray.class] ? resp[@"healthWarnings"] : @[];
+    if (warnings.count == 0) {
+        [lines addObject:@"Health: ok (no warnings)"];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"Health warnings: %lu", (unsigned long)warnings.count]];
+        NSUInteger shown = MIN(warnings.count, (NSUInteger)8);
+        for (NSUInteger i = 0; i < shown; i++) {
+            id warning = warnings[i];
+            if ([warning isKindOfClass:NSString.class]) [lines addObject:[@"- " stringByAppendingString:warning]];
+        }
+        if (warnings.count > shown) {
+            [lines addObject:[NSString stringWithFormat:@"… and %lu more (full list in log bundle)",
+                              (unsigned long)(warnings.count - shown)]];
+        }
+    }
+    [lines addObject:[TMDiagnosticsReporter.sharedReporter statusSummary]];
     return [lines componentsJoinedByString:@"\n"];
 }
 
@@ -805,165 +851,72 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     return [NSString stringWithFormat:@"%.0fw-%.0fh@%.0fx~%@", width, height, scale, suffix];
 }
 
-- (void)postLogBody:(NSData *)body
-        contentType:(NSString *)contentType
-              toURL:(NSURL *)url
-       expectedHost:(NSString *)expectedHost
-         completion:(void (^)(NSString *urlString, NSError *error))completion {
-    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    config.timeoutIntervalForRequest = 30;
-    config.timeoutIntervalForResource = 60;
-    config.HTTPAdditionalHeaders = @{ @"User-Agent": @"TendiesManager/1.4.10" };
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
-                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                       timeoutInterval:30];
-    request.HTTPMethod = @"POST";
-    request.HTTPBody = body;
-    [request setValue:contentType forHTTPHeaderField:@"Content-Type"];
-
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
-                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        [session finishTasksAndInvalidate];
-        if (error) {
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); });
-            return;
-        }
-        NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
-            ? [(NSHTTPURLResponse *)response statusCode] : 0;
-        NSString *text = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-        if (status < 200 || status >= 300) {
-            NSString *message = [NSString stringWithFormat:@"Upload server returned HTTP %ld.", (long)status];
-            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, TMUploadError(message)); });
-            return;
-        }
-        NSString *validated = TMValidatedPasteURL(text, expectedHost);
-        if (!validated) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, TMUploadError(@"Upload server returned an unexpected response."));
-            });
-            return;
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(validated, nil); });
-    }];
-    [task resume];
-}
-
-- (void)uploadLogText:(NSString *)text completion:(void (^)(NSString *urlString, NSError *error))completion {
-    NSData *pasteBody = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (!pasteBody) {
-        completion(nil, TMUploadError(@"Could not encode the log bundle."));
-        return;
-    }
-    [self postLogBody:pasteBody
-          contentType:@"text/plain; charset=utf-8"
-                toURL:[NSURL URLWithString:kTMPasteEndpoint]
-         expectedHost:@"paste.rs"
-           completion:^(NSString *urlString, NSError *error) {
-        if (urlString.length) {
-            completion(urlString, nil);
-            return;
-        }
-        NSString *encoded = [@"syntax=text&expiry_days=14&content=" stringByAppendingString:TMPercentEncode(text)];
-        NSData *dpasteBody = [encoded dataUsingEncoding:NSUTF8StringEncoding];
-        [self postLogBody:dpasteBody
-              contentType:@"application/x-www-form-urlencoded; charset=utf-8"
-                    toURL:[NSURL URLWithString:kTMDpasteEndpoint]
-             expectedHost:@"dpaste.com"
-               completion:completion];
-    }];
-}
-
-- (NSURL *)githubIssueURLForLogURL:(NSString *)logURL {
-    NSBundle *bundle = NSBundle.mainBundle;
-    NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
-    NSString *build = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
-    NSString *ios = UIDevice.currentDevice.systemVersion ?: @"?";
-    NSString *device = [self deviceModelIdentifier];
-    NSString *title = [NSString stringWithFormat:@"Log bundle %@ (%@) — %@ iOS %@", version, build, device, ios];
-    NSString *body = [NSString stringWithFormat:
-        @"Log bundle: %@\n\nApp: %@ (%@)\niOS: %@\nDevice: %@\n\nWhat I did:\n- \n\nWhat happened:\n- \n",
-        logURL, version, build, ios, device];
-    NSString *issue = [NSString stringWithFormat:
-        @"https://github.com/notoriousnick04/tendies-manager/issues/new?title=%@&body=%@",
-        TMPercentEncode(title), TMPercentEncode(body)];
-    return [NSURL URLWithString:issue];
-}
-
 - (void)sendLogsToDev {
     if (self.busy) return;
     [self setBusy:YES text:@"Collecting logs…"];
-
-    NSBundle *bundle = NSBundle.mainBundle;
-    NSString *version = [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
-    NSString *build = [bundle objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?";
-    UIDevice *device = UIDevice.currentDevice;
-    CGRect bounds = UIScreen.mainScreen.bounds;
-    NSString *screen = [NSString stringWithFormat:@"%.0fx%.0f@%.1fx", bounds.size.width, bounds.size.height, UIScreen.mainScreen.scale];
-    NSDictionary *request = @{
-        @"op": @"collectlogs",
-        @"appVersion": version,
-        @"appBuild": build,
-        @"appiOS": device.systemVersion ?: @"?",
-        @"appDevice": [self deviceModelIdentifier],
-        @"appScreen": screen,
-        @"deviceModel": [self deviceModelIdentifier],
-        @"screenClass": [self logicalScreenClass] ?: @"?"
-    };
-
     __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:request completion:^(NSDictionary *resp, NSError *err) {
+    [TMDiagnosticsReporter.sharedReporter collectAndUploadWithReason:@"manual"
+                                                           completion:^(NSString *logText, NSString *urlString, NSError *error) {
         TMWallpapersViewController *self_ = weakSelf;
         if (!self_) return;
-        if (err || ![resp[@"ok"] boolValue]) {
-            [self_ setBusy:NO text:nil];
-            NSString *message = err ? err.localizedDescription
-                : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.");
-            [self_ showAlertWithTitle:@"Could Not Collect Logs" message:message];
-            return;
-        }
-        NSString *text = [resp[@"text"] isKindOfClass:NSString.class] ? resp[@"text"] : nil;
-        if (text.length == 0) {
-            [self_ setBusy:NO text:nil];
-            [self_ showAlertWithTitle:@"Could Not Collect Logs" message:@"The daemon returned an empty log bundle."];
-            return;
-        }
-        [self_ setBusy:YES text:@"Uploading logs…"];
-        [self_ uploadLogText:text completion:^(NSString *urlString, NSError *uploadError) {
-            TMWallpapersViewController *self__ = weakSelf;
-            if (!self__) return;
-            [self__ setBusy:NO text:nil];
-            if (urlString.length == 0) {
-                NSString *message = uploadError ? uploadError.localizedDescription : @"The log upload failed.";
-                UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Log Upload Failed"
-                                                                               message:message
-                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                [alert addAction:[UIAlertAction actionWithTitle:@"Copy Log Bundle" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                    UIPasteboard.generalPasteboard.string = text;
-                }]];
-                [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
-                [self__ presentViewController:alert animated:YES completion:nil];
-                return;
-            }
-            UIPasteboard.generalPasteboard.string = urlString;
-            NSURL *issueURL = [self__ githubIssueURLForLogURL:urlString];
-            NSString *message = [NSString stringWithFormat:@"Uploaded and copied to the clipboard:\n%@\n\nTap Open GitHub Issue, then submit the issue so I can read the log bundle.", urlString];
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Logs Uploaded"
+        [self_ setBusy:NO text:nil];
+        TMDiagnosticsReporter *reporter = TMDiagnosticsReporter.sharedReporter;
+        if (urlString.length == 0) {
+            NSString *message = error.localizedDescription ?: @"The log upload failed.";
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Log Upload Failed"
                                                                            message:message
                                                                     preferredStyle:UIAlertControllerStyleAlert];
-            UIAlertAction *open = [UIAlertAction actionWithTitle:@"Open GitHub Issue" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                if (issueURL) [[UIApplication sharedApplication] openURL:issueURL options:@{} completionHandler:nil];
-            }];
-            [alert addAction:open];
-            [alert addAction:[UIAlertAction actionWithTitle:@"Copy Link" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-                UIPasteboard.generalPasteboard.string = urlString;
-            }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleCancel handler:nil]];
-            alert.preferredAction = open;
-            [self__ presentViewController:alert animated:YES completion:nil];
+            if (logText.length) {
+                [alert addAction:[UIAlertAction actionWithTitle:@"Copy Log Bundle" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                    UIPasteboard.generalPasteboard.string = logText;
+                }]];
+            }
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+            [self_ presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+        UIPasteboard.generalPasteboard.string = urlString;
+        NSURL *issueURL = nil;
+        NSString *issueString = reporter.lastIssueURL ?: [reporter githubIssueURLForLogURL:urlString reason:@"manual"].absoluteString;
+        if (issueString.length) issueURL = [NSURL URLWithString:issueString];
+        NSString *message = [NSString stringWithFormat:@"Uploaded and copied to the clipboard:\n%@\n\nAutomatic reports also upload on launch, install, and failures. Tap Open GitHub Issue, then submit the issue so I can read the log bundle.", urlString];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Logs Uploaded"
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        UIAlertAction *open = [UIAlertAction actionWithTitle:@"Open GitHub Issue" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            if (issueURL) [[UIApplication sharedApplication] openURL:issueURL options:@{} completionHandler:nil];
         }];
+        [alert addAction:open];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Copy Link" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            UIPasteboard.generalPasteboard.string = urlString;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleCancel handler:nil]];
+        alert.preferredAction = open;
+        [self_ presentViewController:alert animated:YES completion:nil];
     }];
+}
+
+- (void)showAutoReportStatus {
+    if (self.busy) return;
+    TMDiagnosticsReporter *reporter = TMDiagnosticsReporter.sharedReporter;
+    NSString *summary = [reporter statusSummary];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Automatic Reports"
+                                                                   message:summary
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    NSString *issueString = reporter.lastIssueURL;
+    if (issueString.length) {
+        NSURL *issueURL = [NSURL URLWithString:issueString];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Open GitHub Issue" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            if (issueURL) [[UIApplication sharedApplication] openURL:issueURL options:@{} completionHandler:nil];
+        }]];
+    }
+    if (reporter.lastReportURL.length) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"Copy Report Link" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            UIPasteboard.generalPasteboard.string = reporter.lastReportURL;
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)performRespring {

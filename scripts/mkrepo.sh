@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.10}"
+VERSION="${VERSION:-1.4.11}"
 DEB="$ROOT/build/pkg/com.killywilly.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
 DOCS="$ROOT/docs"
 
