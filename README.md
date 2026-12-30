@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.20 (build 30)**, manifest schema 14.
+Current release: **1.4.21 (build 31)**, manifest schema 14.
 
 ## Install (Sileo)
 

@@ -11,7 +11,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.20";
+NSString *const TMDaemonVersion = @"1.4.21";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -626,56 +626,87 @@ static BOOL TMStripLiquidGlassFromMainCAMLPreservingOwnership(NSString *mainPath
     if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
     if (text.length == 0) return YES;
 
+    BOOL hasGlassMarker = [text rangeOfString:@"<CABackdropLayer"].location != NSNotFound ||
+                          [text rangeOfString:@"<CASDFLayer"].location != NSNotFound ||
+                          [text rangeOfString:@"<CASDFElementLayer"].location != NSNotFound ||
+                          [text rangeOfString:@"displacementMap"].location != NSNotFound ||
+                          [text rangeOfString:@"CASDFGlassDisplacementEffect"].location != NSNotFound;
+    BOOL hasModules = [text rangeOfString:@"<modules/>"].location != NSNotFound;
+    if (!hasGlassMarker && !hasModules) return YES;
+
+    NSMutableArray<NSValue *> *cutRanges = [NSMutableArray array];
     NSRegularExpressionOptions dotall = NSRegularExpressionDotMatchesLineSeparators;
-    NSRegularExpression *nodeRegex = [NSRegularExpression regularExpressionWithPattern:TMLiquidGlassNodePattern()
-                                                                               options:dotall error:nil];
-    if (!nodeRegex) return YES;
+    if (hasGlassMarker) {
+        NSRegularExpression *nodeRegex = [NSRegularExpression regularExpressionWithPattern:TMLiquidGlassNodePattern()
+                                                                                   options:dotall error:nil];
+        if (!nodeRegex) return YES;
 
-    // Collect IDs declared by glass nodes before removing them so their state
-    // entries are removed with the subtree.
-    NSMutableSet<NSString *> *glassIDs = [NSMutableSet set];
-    NSRegularExpression *idRegex = [NSRegularExpression regularExpressionWithPattern:@"\\bid=\"([^\"]+)\"" options:0 error:nil];
-    for (NSTextCheckingResult *m in [nodeRegex matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
-        NSString *node = [text substringWithRange:m.range];
-        for (NSTextCheckingResult *idm in [idRegex matchesInString:node options:0 range:NSMakeRange(0, node.length)]) {
-            NSString *ident = [node substringWithRange:[idm rangeAtIndex:1]];
-            if (ident.length) [glassIDs addObject:ident];
+        // Collect IDs declared by glass nodes before removing them so their
+        // state entries are removed with the subtree.
+        NSMutableSet<NSString *> *glassIDs = [NSMutableSet set];
+        NSRegularExpression *idRegex = [NSRegularExpression regularExpressionWithPattern:@"\\bid=\"([^\"]+)\"" options:0 error:nil];
+        NSArray<NSTextCheckingResult *> *nodeMatches = [nodeRegex matchesInString:text options:0 range:NSMakeRange(0, text.length)];
+        for (NSTextCheckingResult *m in nodeMatches) {
+            NSString *node = [text substringWithRange:m.range];
+            for (NSTextCheckingResult *idm in [idRegex matchesInString:node options:0 range:NSMakeRange(0, node.length)]) {
+                NSString *ident = [node substringWithRange:[idm rangeAtIndex:1]];
+                if (ident.length) [glassIDs addObject:ident];
+            }
+            NSRange lineStart = [text lineRangeForRange:NSMakeRange(m.range.location, 0)];
+            NSRange lineEnd = [text lineRangeForRange:NSMakeRange(NSMaxRange(m.range) - 1, 0)];
+            NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
+            if (cut.length <= text.length) [cutRanges addObject:[NSValue valueWithRange:cut]];
+        }
+
+        if (glassIDs.count > 0) {
+            NSString *statePattern = @"<LKStateSetValue\\b[^>]*targetId=\"([^\"]+)\"[^>]*>.*?</LKStateSetValue>";
+            NSRegularExpression *stateRegex = [NSRegularExpression regularExpressionWithPattern:statePattern options:dotall error:nil];
+            for (NSTextCheckingResult *m in [stateRegex matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+                NSString *target = [text substringWithRange:[m rangeAtIndex:1]];
+                if (![glassIDs containsObject:target]) continue;
+                NSRange lineStart = [text lineRangeForRange:NSMakeRange(m.range.location, 0)];
+                NSRange lineEnd = [text lineRangeForRange:NSMakeRange(NSMaxRange(m.range) - 1, 0)];
+                NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
+                if (cut.length <= text.length) [cutRanges addObject:[NSValue valueWithRange:cut]];
+            }
         }
     }
 
-    NSMutableString *updated = [text mutableCopy];
-    NSArray<NSTextCheckingResult *> *nodeMatches = [nodeRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)];
-    for (NSInteger i = (NSInteger)nodeMatches.count - 1; i >= 0; i--) {
-        NSRange r = nodeMatches[(NSUInteger)i].range;
-        // Include the line's indentation and trailing newline for a clean document.
-        NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
-        NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
-        NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
-        if (cut.length <= updated.length) [updated deleteCharactersInRange:cut];
-    }
-
-    if (glassIDs.count > 0) {
-        NSString *statePattern = @"<LKStateSetValue\\b[^>]*targetId=\"([^\"]+)\"[^>]*>.*?</LKStateSetValue>";
-        NSRegularExpression *stateRegex = [NSRegularExpression regularExpressionWithPattern:statePattern options:dotall error:nil];
-        NSArray<NSTextCheckingResult *> *stateMatches = [stateRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)];
-        for (NSInteger i = (NSInteger)stateMatches.count - 1; i >= 0; i--) {
-            NSTextCheckingResult *m = stateMatches[(NSUInteger)i];
-            NSString *target = [updated substringWithRange:[m rangeAtIndex:1]];
-            if (![glassIDs containsObject:target]) continue;
-            NSRange r = m.range;
-            NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
-            NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
-            [updated deleteCharactersInRange:NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location)];
+    // Build the result in one pass instead of repeated in-place deletions;
+    // the daemon runs under a tight jetsam limit on large CAML documents.
+    NSMutableString *updated = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger cursor = 0;
+    NSArray<NSValue *> *ordered = [cutRanges sortedArrayUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+        NSUInteger al = a.rangeValue.location, bl = b.rangeValue.location;
+        if (al < bl) return NSOrderedAscending;
+        if (al > bl) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    for (NSValue *v in ordered) {
+        NSRange r = v.rangeValue;
+        if (r.location < cursor) {
+            NSUInteger end = MAX(cursor, NSMaxRange(r));
+            if (end > text.length) end = text.length;
+            cursor = end;
+            continue;
         }
+        if (r.location > text.length) break;
+        NSUInteger end = MIN(NSMaxRange(r), text.length);
+        [updated appendString:[text substringWithRange:NSMakeRange(cursor, r.location - cursor)]];
+        cursor = end;
     }
+    if (cursor < text.length) [updated appendString:[text substringWithRange:NSMakeRange(cursor, text.length - cursor)]];
 
     // Empty <modules/> is another unsupported iOS 26 document section.
-    [updated replaceOccurrencesOfString:@"    <modules/>\n" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
-    [updated replaceOccurrencesOfString:@"<modules/>" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
+    if ([updated rangeOfString:@"<modules/>"].location != NSNotFound) {
+        [updated replaceOccurrencesOfString:@"    <modules/>\n" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
+        [updated replaceOccurrencesOfString:@"<modules/>" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
+    }
 
-    BOOL removed = ![updated isEqualToString:text];
-    if (!removed) return YES;
-    if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
+    if ([updated isEqualToString:text]) return YES;
+    @autoreleasepool {
+        if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
+    }
     if (changed) *changed = YES;
     return YES;
 }
@@ -932,11 +963,9 @@ static BOOL TMInsertElementBlockIntoSection(NSMutableString *xml, NSString *sect
 // referenced image assets alongside. Transparent Floating artwork stays put.
 static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSString *backgroundPath, BOOL *changed) {
     NSData *fData = [NSData dataWithContentsOfFile:floatingPath];
-    NSData *bData = [NSData dataWithContentsOfFile:backgroundPath];
-    if (!fData || !bData || fData.length > 32u * 1024u * 1024u || bData.length > 32u * 1024u * 1024u) return YES;
+    if (!fData || fData.length > 32u * 1024u * 1024u) return YES;
     NSString *fText = [[NSString alloc] initWithData:fData encoding:NSUTF8StringEncoding];
-    NSString *bText = [[NSString alloc] initWithData:bData encoding:NSUTF8StringEncoding];
-    if (!fText.length || !bText.length) return YES;
+    if (!fText.length) return YES;
 
     NSRange rootRange = TMNextCALayerNode(fText, 0);
     if (rootRange.location == NSNotFound) return YES;
@@ -953,7 +982,7 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
     NSString *floatingDir = floatingPath.stringByDeletingLastPathComponent;
     NSString *backgroundDir = backgroundPath.stringByDeletingLastPathComponent;
     NSMutableString *fMut = [fText mutableCopy];
-    NSMutableString *bMut = [bText mutableCopy];
+    NSMutableString *bMut = nil;
     BOOL movedAny = NO;
     NSInteger guard = 0;
     while (guard++ < 64) {
@@ -1001,6 +1030,13 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
                 opaque = bg.count >= 3 && (bg.count < 4 || [bg[3] doubleValue] >= 0.9);
             }
             if (!opaque) continue;
+            if (!bMut) {
+                NSData *bData = [NSData dataWithContentsOfFile:backgroundPath];
+                if (!bData || bData.length > 32u * 1024u * 1024u) return YES;
+                NSString *bText = [[NSString alloc] initWithData:bData encoding:NSUTF8StringEncoding];
+                if (!bText.length) return YES;
+                bMut = [bText mutableCopy];
+            }
             if ([bMut rangeOfString:[NSString stringWithFormat:@"id=\"%@\"", ident]].location != NSNotFound) continue;
             candidate = @{ @"id": ident, @"range": [NSValue valueWithRange:nr], @"node": node,
                            @"asset": assetSrc ?: @"" };
