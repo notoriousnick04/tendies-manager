@@ -9,7 +9,7 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.15";
+NSString *const TMDaemonVersion = @"1.4.16";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -3932,7 +3932,9 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     return [labels componentsJoinedByString:@" + "];
 }
 
-- (NSDictionary *)opList {
+- (NSDictionary *)opList:(NSDictionary *)request {
+    id sizesValue = request[@"sizes"];
+    BOOL includeSizes = [sizesValue isKindOfClass:NSNumber.class] ? [sizesValue boolValue] : YES;
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
     if (!container) return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err), @"pbFound": @NO };
@@ -3972,7 +3974,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             [extensions addObject:ext];
             if (![folderNames containsObject:folder]) {
                 [folderNames addObject:folder];
-                size += TMDirectorySize(path);
+                if (includeSizes) size += TMDirectorySize(path);
             }
             [managedKeys addObject:[NSString stringWithFormat:@"%@|%@", ext, folder]];
         }
@@ -4038,7 +4040,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
                 @"descriptorCount": @1,
                 @"folders": @[ folder ],
                 @"extensions": @[ ext ],
-                @"size": @(TMDirectorySize(path)),
+                @"size": includeSizes ? @(TMDirectorySize(path)) : @0,
                 @"source": @""
             }];
         }
@@ -4244,7 +4246,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if ([op isEqualToString:@"diagnostics"]) return [self opDiagnostics];
             if ([op isEqualToString:@"collectlogs"]) return [self opCollectLogs:request];
             if ([op isEqualToString:@"logtail"]) return [self opLogTail:request];
-            if ([op isEqualToString:@"list"]) return [self opList];
+            if ([op isEqualToString:@"list"]) return [self opList:request];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
             if ([op isEqualToString:@"reset"]) return [self opReset:request];

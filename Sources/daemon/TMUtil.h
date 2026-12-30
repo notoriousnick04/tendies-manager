@@ -15,8 +15,9 @@ BOOL TMWriteBinaryPlist(id obj, NSString *path, NSError * _Nullable * _Nullable 
 /// Signals every process whose short name matches. Returns the number signalled.
 int TMKillProcessesNamed(NSString *name);
 
-/// Restarts SpringBoard: tries launchctl kickstart first, then SIGKILL fallback.
-/// Returns non-zero on success; methodOut receives "launchctl" or "signal".
+/// Restarts SpringBoard: SIGKILLs it so launchd relaunches it immediately,
+/// falling back to launchctl kickstart only if no SpringBoard process is found.
+/// Returns non-zero on success; methodOut receives "signal" or "launchctl".
 int TMRespringSpringBoard(NSString * _Nullable * _Nullable methodOut);
 
 /// Recursively sums regular file sizes. Missing paths return 0.

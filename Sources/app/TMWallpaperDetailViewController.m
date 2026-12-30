@@ -615,7 +615,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
 
 - (void)refreshInstalledState {
     __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"list" } completion:^(NSDictionary *resp, NSError *error) {
+    [self.client sendRequestAsync:@{ @"op": @"list", @"sizes": @NO } completion:^(NSDictionary *resp, NSError *error) {
         TMWallpaperDetailViewController *strongSelf = weakSelf;
         if (!strongSelf || error || ![resp[@"ok"] boolValue]) return;
         NSArray *items = [resp[@"items"] isKindOfClass:NSArray.class] ? resp[@"items"] : nil;
@@ -711,7 +711,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             }
             NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
             NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-            TMTriggerCollectionsRefresh();
+            TMTriggerCollectionsRefreshAsync(nil);
             NSMutableString *message = [NSMutableString stringWithFormat:
                 @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
                 item.name, count, count.integerValue == 1 ? @"" : @"s"];

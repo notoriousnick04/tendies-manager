@@ -450,7 +450,7 @@ static UIImage *TMCommunityPlaceholderImage(void) {
 
 - (void)refreshInstalledNames {
     __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"list" } completion:^(NSDictionary *resp, NSError *error) {
+    [self.client sendRequestAsync:@{ @"op": @"list", @"sizes": @NO } completion:^(NSDictionary *resp, NSError *error) {
         TMCommunityViewController *strongSelf = weakSelf;
         if (!strongSelf || error || ![resp[@"ok"] boolValue]) return;
         NSArray *items = [resp[@"items"] isKindOfClass:NSArray.class] ? resp[@"items"] : nil;

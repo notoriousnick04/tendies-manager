@@ -129,6 +129,7 @@ static UIImage *TMOtherTileImage(void) {
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) BOOL refreshing;
+@property (nonatomic, assign) NSUInteger listGeneration;
 @property (nonatomic, copy, nullable) NSString *daemonError;
 
 @property (nonatomic, strong) UIBarButtonItem *addButton;
@@ -281,13 +282,14 @@ static UIImage *TMOtherTileImage(void) {
 }
 
 - (void)reloadList {
-    if (self.busy || self.refreshing) {
+    if (self.busy) {
         [self.refreshControl endRefreshing];
         return;
     }
     self.refreshing = YES;
+    NSUInteger generation = ++self.listGeneration;
     __weak typeof(self) weakSelf = self;
-    NSMutableDictionary *listRequest = [@{ @"op": @"list" } mutableCopy];
+    NSMutableDictionary *listRequest = [@{ @"op": @"list", @"sizes": @NO } mutableCopy];
     NSString *listScreenClass = [self logicalScreenClass];
     if (listScreenClass.length) listRequest[@"screenClass"] = listScreenClass;
     NSString *listDeviceModel = [self deviceModelIdentifier];
@@ -295,6 +297,7 @@ static UIImage *TMOtherTileImage(void) {
     [self.client sendRequestAsync:listRequest completion:^(NSDictionary *resp, NSError *err) {
         TMWallpapersViewController *self_ = weakSelf;
         if (!self_) return;
+        if (generation != self_.listGeneration) return;
         self_.refreshing = NO;
         self_.loading = NO;
         [self_.refreshControl endRefreshing];
@@ -494,20 +497,59 @@ static UIImage *TMOtherTileImage(void) {
 
 #pragma mark - State + empties
 
+- (void)setTableHeaderVisible:(BOOL)visible {
+    if (visible) {
+        if (self.tableView.tableHeaderView != self.headerView) {
+            self.tableView.tableHeaderView = self.headerView;
+            [self sizeTableHeaderToFit];
+        }
+    } else if (self.tableView.tableHeaderView != nil) {
+        self.tableView.tableHeaderView = nil;
+    }
+}
+
+- (void)applyLocalRemovalForKeys:(NSArray<NSString *> *)keys {
+    if (keys.count == 0) return;
+    NSSet<NSString *> *removedKeys = [NSSet setWithArray:keys];
+    BOOL changed = NO;
+
+    NSMutableArray<NSDictionary *> *managed = [NSMutableArray array];
+    for (NSDictionary *item in self.managedItems) {
+        NSString *key = [item[@"key"] isKindOfClass:NSString.class] ? item[@"key"] : nil;
+        if (key && [removedKeys containsObject:key]) changed = YES;
+        else [managed addObject:item];
+    }
+    NSMutableArray<NSDictionary *> *unmanaged = [NSMutableArray array];
+    for (NSDictionary *item in self.unmanagedItems) {
+        NSString *key = [item[@"key"] isKindOfClass:NSString.class] ? item[@"key"] : nil;
+        if (key && [removedKeys containsObject:key]) changed = YES;
+        else [unmanaged addObject:item];
+    }
+    if (changed) {
+        self.managedItems = managed;
+        self.unmanagedItems = unmanaged;
+        [self.tableView reloadData];
+        [self updateViewState];
+    }
+}
+
 - (void)updateViewState {
     BOOL hasManaged = self.managedItems.count > 0;
     BOOL hasUnmanaged = self.showUnmanaged && self.unmanagedItems.count > 0;
+    BOOL showsEmptyState = NO;
 
     if (self.daemonError) {
         self.tableView.backgroundView = [self emptyStateViewWithTitle:@"Can't Load Wallpapers"
                                                               message:self.daemonError
                                                               spinner:NO
                                                                 retry:YES];
+        showsEmptyState = YES;
     } else if (self.loading && !hasManaged && !hasUnmanaged) {
         self.tableView.backgroundView = [self emptyStateViewWithTitle:@"Loading…"
                                                               message:nil
                                                               spinner:YES
                                                                 retry:NO];
+        showsEmptyState = YES;
     } else if (!hasManaged && !hasUnmanaged) {
         NSString *message = self.showUnmanaged
             ? @"PosterBoard has no descriptors yet. Import a .tendies wallpaper pack to get started."
@@ -516,10 +558,14 @@ static UIImage *TMOtherTileImage(void) {
                                                               message:message
                                                               spinner:NO
                                                                 retry:NO];
+        showsEmptyState = YES;
     } else {
         self.tableView.backgroundView = nil;
     }
-    self.tableView.separatorStyle = (self.daemonError || (!hasManaged && !hasUnmanaged))
+    // The empty-state background is centred over the full table; hide the
+    // library card while it is showing so the two never overlap.
+    [self setTableHeaderVisible:!showsEmptyState];
+    self.tableView.separatorStyle = showsEmptyState
         ? UITableViewCellSeparatorStyleNone
         : UITableViewCellSeparatorStyleSingleLine;
 
@@ -857,7 +903,7 @@ static UIImage *TMOtherTileImage(void) {
         NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
         NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : displayName;
         NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-        TMTriggerCollectionsRefresh();
+        TMTriggerCollectionsRefreshAsync(nil);
         NSMutableString *message = [NSMutableString stringWithFormat:
             @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
             name, count, count.integerValue == 1 ? @"" : @"s"];
@@ -900,16 +946,22 @@ static UIImage *TMOtherTileImage(void) {
         [self_ setBusy:NO text:nil];
         if (err) {
             [self_ showAlertWithTitle:@"Remove Failed" message:err.localizedDescription];
+            [self_ reloadList];
             return;
         }
         if (![resp[@"ok"] boolValue]) {
             NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
             [self_ showAlertWithTitle:@"Remove Failed" message:message];
+            [self_ reloadList];
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
         NSArray *errors = [resp[@"errors"] isKindOfClass:NSArray.class] ? resp[@"errors"] : nil;
-        if (removed.integerValue > 0) TMTriggerCollectionsRefresh();
+        if (removed.integerValue > 0) {
+            TMTriggerCollectionsRefreshAsync(nil);
+            [self_ applyLocalRemovalForKeys:keys];
+        }
+        [self_ reloadList];
         if (errors.count > 0) {
             NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\n%@",
                                  removed, removed.integerValue == 1 ? @"" : @"s", [errors componentsJoinedByString:@"\n"]];
@@ -919,7 +971,6 @@ static UIImage *TMOtherTileImage(void) {
                                  removed, removed.integerValue == 1 ? @"" : @"s"];
             [self_ showAlertWithTitle:@"Removed" message:message];
         }
-        [self_ reloadList];
     }];
 }
 
@@ -954,17 +1005,20 @@ static UIImage *TMOtherTileImage(void) {
             [self_ showAlertWithTitle:@"Refresh Failed" message:message];
             return;
         }
-        BOOL triggered = TMTriggerCollectionsRefresh();
-        [self_ setBusy:NO text:nil];
-        if (triggered) {
-            [self_ showAlertWithTitle:@"Collections Refreshed"
-                              message:@"PosterBoard was restarted and asked to reload Collections. New wallpapers can take a few minutes to appear under Add New Wallpaper → Collections."];
-        } else {
-            [self_ showAlertWithTitle:@"Refresh Requested"
-                              message:@"PosterBoard was restarted and its reload flags were reset. New wallpapers can take a few minutes to appear; if they do not, respring or reboot."
-                       offerRespring:YES];
-        }
-        [self_ reloadList];
+        TMTriggerCollectionsRefreshAsync(^(BOOL triggered) {
+            TMWallpapersViewController *syncSelf = weakSelf;
+            if (!syncSelf) return;
+            [syncSelf setBusy:NO text:nil];
+            if (triggered) {
+                [syncSelf showAlertWithTitle:@"Collections Refreshed"
+                                     message:@"PosterBoard was restarted and asked to reload Collections. New wallpapers can take a few minutes to appear under Add New Wallpaper → Collections."];
+            } else {
+                [syncSelf showAlertWithTitle:@"Refresh Requested"
+                                     message:@"PosterBoard was restarted and its reload flags were reset. New wallpapers can take a few minutes to appear; if they do not, respring or reboot."
+                              offerRespring:YES];
+            }
+            [syncSelf reloadList];
+        });
     }];
 }
 
@@ -986,11 +1040,16 @@ static UIImage *TMOtherTileImage(void) {
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
-        if (removed.integerValue > 0) TMTriggerCollectionsRefresh();
+        if (removed.integerValue > 0) TMTriggerCollectionsRefreshAsync(nil);
+        if ([scope isEqualToString:@"managed"]) {
+            self_.managedItems = @[];
+            [self_.tableView reloadData];
+            [self_ updateViewState];
+        }
+        [self_ reloadList];
         NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
                              removed, removed.integerValue == 1 ? @"" : @"s"];
         [self_ showAlertWithTitle:successTitle message:message];
-        [self_ reloadList];
     }];
 }
 

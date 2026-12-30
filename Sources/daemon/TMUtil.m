@@ -134,6 +134,13 @@ static BOOL TMSpawnAndWait(NSString *path, NSArray<NSString *> *args, NSTimeInte
 }
 
 int TMRespringSpringBoard(NSString **methodOut) {
+    int killed = TMKillProcessesNamed(@"SpringBoard");
+    if (killed > 0) {
+        if (methodOut) *methodOut = @"signal";
+        return killed;
+    }
+    // launchctl kickstart can block until SpringBoard finishes relaunching;
+    // the direct signal above returns at once and launchd does the restart.
     NSArray<NSString *> *launchctlPaths = @[
         @"/var/jb/bin/launchctl",
         @"/var/jb/usr/bin/launchctl",
@@ -152,9 +159,8 @@ int TMRespringSpringBoard(NSString **methodOut) {
             }
         }
     }
-    int killed = TMKillProcessesNamed(@"SpringBoard");
-    if (methodOut) *methodOut = @"signal";
-    return killed;
+    if (methodOut) *methodOut = @"none";
+    return 0;
 }
 
 unsigned long long TMDirectorySize(NSString *path) {

@@ -23,3 +23,19 @@ BOOL TMTriggerCollectionsRefresh(void) {
     id result = ((id (*)(id, SEL, id))implementation)((id)settings, selector, language);
     return result != nil;
 }
+
+void TMTriggerCollectionsRefreshAsync(void (^completion)(BOOL)) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.killywilly.tendies.collections-refresh", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        BOOL triggered = TMTriggerCollectionsRefresh();
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(triggered);
+            });
+        }
+    });
+}
