@@ -5,7 +5,7 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.2.1";
+NSString *const TMDaemonVersion = @"1.2.2";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";

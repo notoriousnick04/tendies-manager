@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.2.1}"
+VERSION="${VERSION:-1.2.2}"
 SDK="${IOS_SDK:-$ROOT/.toolchain/iPhoneOS16.5.sdk}"
 LDID="${LDID:-$ROOT/.toolchain/ldid}"
 MIN_IOS="${MIN_IOS:-16.0}"
@@ -57,7 +57,7 @@ clang "${TARGET[@]}" "${DAEMON_FLAGS[@]}" \
 	"$ROOT/Sources/app/TMCommunityViewController.m" \
 	"$ROOT/Sources/app/TMWallpaperDetailViewController.m" \
 	-framework UIKit -framework Foundation -framework UniformTypeIdentifiers \
-	-framework CoreGraphics -framework QuartzCore -framework ImageIO \
+	-framework CoreGraphics -framework QuartzCore -framework ImageIO -framework WebKit \
 	-o "$BUILD/TendiesManager"
 
 echo "==> signing"

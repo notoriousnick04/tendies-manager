@@ -2,14 +2,17 @@
 #import "TMCommunityViewController.h"
 #import "TMImageCache.h"
 #import "TMClient.h"
+#import <WebKit/WebKit.h>
 
-@interface TMWallpaperDetailViewController ()
+@interface TMWallpaperDetailViewController () <WKNavigationDelegate>
 @property (nonatomic, strong) TMCommunityWallpaper *wallpaper;
 @property (nonatomic, strong) TMCommunityCatalog *catalog;
 @property (nonatomic, strong) TMClient *client;
 
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIImageView *previewView;
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, assign) BOOL fallbackStarted;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *creatorLabel;
 @property (nonatomic, strong) UILabel *descriptionLabel;
@@ -34,6 +37,7 @@
 
 - (void)dealloc {
     [_previewTask cancel];
+    _webView.navigationDelegate = nil;
 }
 
 - (void)viewDidLoad {
@@ -55,6 +59,24 @@
     self.previewView.clipsToBounds = YES;
     self.previewView.layer.borderWidth = 0.5;
     self.previewView.layer.borderColor = UIColor.separatorColor.CGColor;
+
+    self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:[[WKWebViewConfiguration alloc] init]];
+    self.webView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.webView.navigationDelegate = self;
+    self.webView.opaque = NO;
+    self.webView.backgroundColor = UIColor.clearColor;
+    self.webView.scrollView.backgroundColor = UIColor.clearColor;
+    self.webView.scrollView.scrollEnabled = NO;
+    self.webView.scrollView.bounces = NO;
+    self.webView.userInteractionEnabled = NO;
+    self.webView.hidden = YES;
+    [self.previewView addSubview:self.webView];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.webView.topAnchor constraintEqualToAnchor:self.previewView.topAnchor],
+        [self.webView.leadingAnchor constraintEqualToAnchor:self.previewView.leadingAnchor],
+        [self.webView.trailingAnchor constraintEqualToAnchor:self.previewView.trailingAnchor],
+        [self.webView.bottomAnchor constraintEqualToAnchor:self.previewView.bottomAnchor]
+    ]];
 
     self.nameLabel = [[UILabel alloc] init];
     self.nameLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
@@ -130,13 +152,39 @@
 - (void)loadPreview {
     if (!self.wallpaper.previewURL) return;
     __weak typeof(self) weakSelf = self;
-    self.previewTask = [[TMImageCache sharedCache] loadAnimatedPreviewAtURL:self.wallpaper.previewURL
+
+    // Fast proxy still fills the frame while WebKit loads the original GIF.
+    self.previewTask = [[TMImageCache sharedCache] loadPreviewAtURL:self.wallpaper.previewURL
                                                           progress:^(TMAnimatedImage *partial) {
         TMWallpaperDetailViewController *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.previewView.animationImages.count > 0) return;
+        if (!strongSelf || !strongSelf.webView.hidden || strongSelf.fallbackStarted) return;
         if (partial.poster) strongSelf.previewView.image = partial.poster;
     }
                                                          completion:^(TMAnimatedImage *image) {
+        TMWallpaperDetailViewController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.webView.hidden || strongSelf.fallbackStarted || !image) return;
+        if (image.poster) strongSelf.previewView.image = image.poster;
+    }];
+
+    NSString *src = self.wallpaper.previewURL.absoluteString;
+    src = [src stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    NSString *html = [NSString stringWithFormat:
+        @"<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<style>html,body{margin:0;padding:0;width:100%%;height:100%%;background:transparent;overflow:hidden}"
+         "body{display:flex;align-items:center;justify-content:center}"
+         "img{max-width:100%%;max-height:100%%;width:auto;height:auto;display:block;-webkit-user-select:none}</style>"
+         "</head><body><img src='%@'></body></html>", src];
+    [self.webView loadHTMLString:html baseURL:nil];
+}
+
+- (void)startFrameFallback {
+    if (self.fallbackStarted) return;
+    self.fallbackStarted = YES;
+    self.webView.hidden = YES;
+    __weak typeof(self) weakSelf = self;
+    self.previewTask = [[TMImageCache sharedCache] loadAnimatedPreviewAtURL:self.wallpaper.previewURL
+                                                                  progress:nil
+                                                                completion:^(TMAnimatedImage *image) {
         TMWallpaperDetailViewController *strongSelf = weakSelf;
         if (!strongSelf || !image) return;
         if (image.frames.count > 0) {
@@ -149,6 +197,23 @@
             strongSelf.previewView.image = image.poster;
         }
     }];
+}
+
+#pragma mark - WKNavigationDelegate
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (self.fallbackStarted) return;
+    self.webView.hidden = NO;
+    [self.previewView stopAnimating];
+    self.previewView.animationImages = nil;
+}
+
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self startFrameFallback];
+}
+
+- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self startFrameFallback];
 }
 
 - (void)setInstalling:(BOOL)installing {
