@@ -51,6 +51,9 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
 @property (nonatomic, strong) UILabel *hudLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *hudSpinner;
 
+- (NSString *)deviceModelIdentifier;
+- (nullable NSString *)logicalScreenClass;
+
 @end
 
 @implementation TMWallpapersViewController
@@ -188,7 +191,12 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     }
     self.refreshing = YES;
     __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"list" } completion:^(NSDictionary *resp, NSError *err) {
+    NSMutableDictionary *listRequest = [@{ @"op": @"list" } mutableCopy];
+    NSString *listScreenClass = [self logicalScreenClass];
+    if (listScreenClass.length) listRequest[@"screenClass"] = listScreenClass;
+    NSString *listDeviceModel = [self deviceModelIdentifier];
+    if (listDeviceModel.length) listRequest[@"deviceModel"] = listDeviceModel;
+    [self.client sendRequestAsync:listRequest completion:^(NSDictionary *resp, NSError *err) {
         TMWallpapersViewController *self_ = weakSelf;
         if (!self_) return;
         self_.refreshing = NO;
@@ -538,7 +546,12 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     NSString *displayName = fileName.stringByDeletingPathExtension;
     [self setBusy:YES text:@"Installing wallpaper…"];
     __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"install", @"path": tmpPath, @"name": displayName }
+    NSMutableDictionary *installRequest = [@{ @"op": @"install", @"path": tmpPath, @"name": displayName } mutableCopy];
+    NSString *screenClass = [self logicalScreenClass];
+    if (screenClass.length) installRequest[@"screenClass"] = screenClass;
+    NSString *deviceModel = [self deviceModelIdentifier];
+    if (deviceModel.length) installRequest[@"deviceModel"] = deviceModel;
+    [self.client sendRequestAsync:installRequest
                        completion:^(NSDictionary *resp, NSError *err) {
         TMWallpapersViewController *self_ = weakSelf;
         if (!self_) return;
@@ -781,6 +794,17 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     return @"?";
 }
 
+- (NSString *)logicalScreenClass {
+    UIScreen *screen = UIScreen.mainScreen;
+    CGRect bounds = screen.bounds;
+    CGFloat width = MIN(bounds.size.width, bounds.size.height);
+    CGFloat height = MAX(bounds.size.width, bounds.size.height);
+    CGFloat scale = screen.scale;
+    if (width <= 0 || height <= 0 || scale <= 0) return nil;
+    NSString *suffix = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad ? @"ipad" : @"iphone";
+    return [NSString stringWithFormat:@"%.0fw-%.0fh@%.0fx~%@", width, height, scale, suffix];
+}
+
 - (void)postLogBody:(NSData *)body
         contentType:(NSString *)contentType
               toURL:(NSURL *)url
@@ -789,7 +813,7 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
     config.timeoutIntervalForResource = 60;
-    config.HTTPAdditionalHeaders = @{ @"User-Agent": @"TendiesManager/1.4.6" };
+    config.HTTPAdditionalHeaders = @{ @"User-Agent": @"TendiesManager/1.4.7" };
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
@@ -883,7 +907,9 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
         @"appBuild": build,
         @"appiOS": device.systemVersion ?: @"?",
         @"appDevice": [self deviceModelIdentifier],
-        @"appScreen": screen
+        @"appScreen": screen,
+        @"deviceModel": [self deviceModelIdentifier],
+        @"screenClass": [self logicalScreenClass] ?: @"?"
     };
 
     __weak typeof(self) weakSelf = self;

@@ -7,14 +7,15 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.4.6";
+NSString *const TMDaemonVersion = @"1.4.7";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 4;
+static const NSInteger kCurrentManifestSchema = 5;
+static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
 static NSString *const kExtCollectionsModern = @"com.apple.Posters.CollectionsPosterApp";
@@ -161,6 +162,198 @@ static NSString *TMDescribePlistValue(id value) {
     return [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
 }
 
+static NSString *TMTrimmedRequestString(NSDictionary *request, NSString *key) {
+    id value = request[key];
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *s = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (s.length > 240) s = [s substringToIndex:240];
+    return s;
+}
+
+/// Stock WallpaperKit descriptor classes look like `414w-896h@2x~iphone`.
+static BOOL TMIsValidScreenClass(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || s.length < 12 || s.length > 40) return NO;
+    NSRange r = [s rangeOfString:@"^[0-9]{2,4}w-[0-9]{2,4}h@[0-9]x~(iphone|ipad|ipod)$"
+                         options:NSRegularExpressionSearch];
+    return r.location != NSNotFound;
+}
+
+static BOOL TMIsValidDeviceModel(NSString *s) {
+    if (![s isKindOfClass:NSString.class] || s.length < 4 || s.length > 32) return NO;
+    NSRange r = [s rangeOfString:@"^[A-Za-z]+[0-9]+,[0-9]+$" options:NSRegularExpressionSearch];
+    return r.location != NSNotFound;
+}
+
+static NSRegularExpression *TMScreenClassRegex(void) {
+    static NSRegularExpression *regex = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"[0-9]{2,4}w-[0-9]{2,4}h@[0-9]x~(?:iphone|ipad|ipod)"
+                                                          options:0
+                                                            error:nil];
+    });
+    return regex;
+}
+
+static NSArray<NSString *> *TMScreenClassesInString(NSString *s) {
+    NSRegularExpression *regex = TMScreenClassRegex();
+    if (!regex || s.length == 0) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSArray<NSTextCheckingResult *> *matches = [regex matchesInString:s options:0 range:NSMakeRange(0, s.length)];
+    for (NSTextCheckingResult *match in matches) {
+        NSString *token = [s substringWithRange:match.range];
+        if (![out containsObject:token]) [out addObject:token];
+    }
+    return out;
+}
+
+/// Rewrites the logical screen class embedded in every string value/key of a plist.
+static id TMObjectReplacingScreenClasses(id obj, NSArray<NSString *> *oldClasses, NSString *targetClass) {
+    if ([obj isKindOfClass:NSString.class]) {
+        NSString *s = obj;
+        for (NSString *oldClass in oldClasses) {
+            if ([s containsString:oldClass]) {
+                s = [s stringByReplacingOccurrencesOfString:oldClass withString:targetClass];
+            }
+        }
+        return s;
+    }
+    if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = obj;
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:dict.count];
+        for (id key in dict) {
+            id newKey = key;
+            if ([key isKindOfClass:NSString.class]) {
+                newKey = TMObjectReplacingScreenClasses(key, oldClasses, targetClass);
+            }
+            out[newKey] = TMObjectReplacingScreenClasses(dict[key], oldClasses, targetClass);
+        }
+        return out;
+    }
+    if ([obj isKindOfClass:NSArray.class]) {
+        NSArray *array = obj;
+        NSMutableArray *out = [NSMutableArray arrayWithCapacity:array.count];
+        for (id item in array) [out addObject:TMObjectReplacingScreenClasses(item, oldClasses, targetClass)];
+        return out;
+    }
+    return obj;
+}
+
+static BOOL TMWriteDataPreservingOwnership(NSData *data, NSString *path);
+
+static BOOL TMWritePlistPreservingOwnership(id plist, NSString *path, NSPropertyListFormat format) {
+    NSError *err = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:plist
+                                                              format:format
+                                                             options:0
+                                                               error:&err];
+    if (!data) {
+        data = [NSPropertyListSerialization dataWithPropertyList:plist
+                                                          format:NSPropertyListBinaryFormat_v1_0
+                                                         options:0
+                                                           error:&err];
+    }
+    if (!data) {
+        NSLog(@"[tendiesd] could not serialize %@: %@", path, err);
+        return NO;
+    }
+    return TMWriteDataPreservingOwnership(data, path);
+}
+
+static id TMReadPlistWithFormat(NSString *path, NSPropertyListFormat *format) {
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return nil;
+    NSError *err = nil;
+    id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                       options:NSPropertyListImmutable
+                                                        format:format
+                                                         error:&err];
+    return err ? nil : obj;
+}
+
+static void TMAddScreenClassesFromObject(id obj, NSMutableArray<NSString *> *out) {
+    if ([obj isKindOfClass:NSString.class]) {
+        for (NSString *token in TMScreenClassesInString(obj)) {
+            if (![out containsObject:token]) [out addObject:token];
+        }
+    } else if ([obj isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = obj;
+        for (id key in dict) {
+            TMAddScreenClassesFromObject(key, out);
+            TMAddScreenClassesFromObject(dict[key], out);
+        }
+    } else if ([obj isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)obj) TMAddScreenClassesFromObject(item, out);
+    }
+}
+
+static BOOL TMPlistCandidate(NSString *path) {
+    NSString *name = path.lastPathComponent;
+    return [name isEqualToString:kMarkerUserInfo] ||
+           [name isEqualToString:kMarkerWallpaper] ||
+           [name hasSuffix:@".plist"];
+}
+
+static NSDictionary<NSString *, NSString *> *TMModelScreenClassMap(void) {
+    static NSDictionary<NSString *, NSString *> *map = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            // iPhone X / XS / XR / 11 generation
+            @"iPhone10,3": @"375w-812h@3x~iphone",
+            @"iPhone10,6": @"375w-812h@3x~iphone",
+            @"iPhone11,2": @"375w-812h@3x~iphone",
+            @"iPhone11,4": @"414w-896h@3x~iphone",
+            @"iPhone11,6": @"414w-896h@3x~iphone",
+            @"iPhone11,8": @"414w-896h@2x~iphone",
+            @"iPhone12,1": @"414w-896h@2x~iphone",
+            @"iPhone12,3": @"375w-812h@3x~iphone",
+            @"iPhone12,5": @"414w-896h@3x~iphone",
+            @"iPhone12,8": @"375w-667h@2x~iphone",
+            // iPhone 12 / 13 / SE 3
+            @"iPhone13,1": @"375w-812h@3x~iphone",
+            @"iPhone13,2": @"390w-844h@3x~iphone",
+            @"iPhone13,3": @"390w-844h@3x~iphone",
+            @"iPhone13,4": @"428w-926h@3x~iphone",
+            @"iPhone14,2": @"390w-844h@3x~iphone",
+            @"iPhone14,3": @"428w-926h@3x~iphone",
+            @"iPhone14,4": @"375w-812h@3x~iphone",
+            @"iPhone14,5": @"390w-844h@3x~iphone",
+            @"iPhone14,6": @"375w-667h@2x~iphone",
+            // iPhone 14 / 15 / 16
+            @"iPhone14,7": @"390w-844h@3x~iphone",
+            @"iPhone14,8": @"428w-926h@3x~iphone",
+            @"iPhone15,2": @"393w-852h@3x~iphone",
+            @"iPhone15,3": @"430w-932h@3x~iphone",
+            @"iPhone15,4": @"393w-852h@3x~iphone",
+            @"iPhone15,5": @"430w-932h@3x~iphone",
+            @"iPhone16,1": @"393w-852h@3x~iphone",
+            @"iPhone16,2": @"430w-932h@3x~iphone",
+            @"iPhone17,1": @"402w-874h@3x~iphone",
+            @"iPhone17,2": @"440w-956h@3x~iphone",
+            @"iPhone17,3": @"393w-852h@3x~iphone",
+            @"iPhone17,4": @"430w-932h@3x~iphone",
+            @"iPhone17,5": @"390w-844h@3x~iphone",
+            // iPad classes
+            @"iPad8,1": @"820w-1180h@2x~ipad",
+            @"iPad8,9": @"820w-1180h@2x~ipad",
+            @"iPad8,11": @"1024w-1366h@2x~ipad",
+            @"iPad11,1": @"744w-1133h@2x~ipad",
+            @"iPad11,3": @"820w-1180h@2x~ipad",
+            @"iPad11,6": @"810w-1080h@2x~ipad",
+            @"iPad11,7": @"810w-1080h@2x~ipad",
+            @"iPad13,1": @"820w-1180h@2x~ipad",
+            @"iPad13,4": @"1024w-1366h@2x~ipad",
+            @"iPad13,8": @"1024w-1366h@2x~ipad",
+            @"iPad13,16": @"820w-1180h@2x~ipad",
+            @"iPad14,8": @"820w-1180h@2x~ipad",
+            @"iPad16,3": @"834w-1210h@2x~ipad",
+            @"iPad16,5": @"1032w-1376h@2x~ipad"
+        };
+    });
+    return map;
+}
+
 #pragma mark - Store
 
 @implementation TMStore
@@ -274,7 +467,11 @@ static NSString *TMDescribePlistValue(id value) {
 }
 
 - (BOOL)saveManifest:(NSArray *)items {
-    NSDictionary *root = @{ @"version": @(kCurrentManifestSchema), @"items": items };
+    return [self saveManifest:items version:kCurrentManifestSchema];
+}
+
+- (BOOL)saveManifest:(NSArray *)items version:(NSInteger)version {
+    NSDictionary *root = @{ @"version": @(version), @"items": items };
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
@@ -289,6 +486,186 @@ static NSString *TMDescribePlistValue(id value) {
         chmod(self.manifestPath.fileSystemRepresentation, 0644);
     }
     return ok;
+}
+
+#pragma mark - Device screen class
+
+- (NSString *)identityCachePath {
+    return [kDataDir stringByAppendingPathComponent:kScreenClassCacheName];
+}
+
+- (NSDictionary<NSString *, NSString *> *)readIdentityCache {
+    NSData *data = [NSData dataWithContentsOfFile:self.identityCachePath];
+    if (!data) return @{};
+    id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![root isKindOfClass:NSDictionary.class]) return @{};
+    NSString *screenClass = ((NSDictionary *)root)[@"screenClass"];
+    NSString *deviceModel = ((NSDictionary *)root)[@"deviceModel"];
+    return @{
+        @"screenClass": TMIsValidScreenClass(screenClass) ? screenClass : @"",
+        @"deviceModel": TMIsValidDeviceModel(deviceModel) ? deviceModel : @""
+    };
+}
+
+- (NSString *)unameDeviceModel {
+    struct utsname uts;
+    if (uname(&uts) == 0) {
+        NSString *machine = [NSString stringWithUTF8String:uts.machine];
+        if (TMIsValidDeviceModel(machine)) return machine;
+    }
+    return nil;
+}
+
+- (void)updateIdentityCacheWithRequest:(NSDictionary *)request {
+    NSDictionary<NSString *, NSString *> *cache = [self readIdentityCache];
+    NSString *model = TMTrimmedRequestString(request, @"deviceModel");
+    if (!TMIsValidDeviceModel(model)) model = cache[@"deviceModel"];
+    if (!TMIsValidDeviceModel(model)) model = [self unameDeviceModel];
+    NSString *screenClass = TMTrimmedRequestString(request, @"screenClass");
+    if (!TMIsValidScreenClass(screenClass)) screenClass = cache[@"screenClass"];
+    if (!TMIsValidScreenClass(screenClass) && model.length) screenClass = TMModelScreenClassMap()[model];
+    if (!TMIsValidDeviceModel(model)) model = nil;
+    if (!TMIsValidScreenClass(screenClass)) screenClass = nil;
+    if (!model && !screenClass) return;
+    if (([cache[@"deviceModel"] isEqual:model ?: @""] && [cache[@"screenClass"] isEqual:screenClass ?: @""])) return;
+
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if (model) out[@"deviceModel"] = model;
+    if (screenClass) out[@"screenClass"] = screenClass;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingPrettyPrinted error:nil];
+    if (!data) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:kDataDir withIntermediateDirectories:YES attributes:nil error:nil];
+    if ([data writeToFile:self.identityCachePath options:NSDataWritingAtomic error:nil]) {
+        uid_t uid; gid_t gid;
+        TMGetOwner(@"/var/mobile", &uid, &gid);
+        chown(self.identityCachePath.fileSystemRepresentation, uid, gid);
+        chmod(self.identityCachePath.fileSystemRepresentation, 0644);
+    }
+}
+
+- (NSString *)resolvedDeviceModelForRequest:(NSDictionary *)request updateCache:(BOOL)updateCache {
+    if (updateCache) [self updateIdentityCacheWithRequest:request];
+    NSDictionary<NSString *, NSString *> *cache = [self readIdentityCache];
+    NSString *model = TMTrimmedRequestString(request, @"deviceModel");
+    if (!TMIsValidDeviceModel(model)) model = cache[@"deviceModel"];
+    if (!TMIsValidDeviceModel(model)) model = [self unameDeviceModel];
+    return TMIsValidDeviceModel(model) ? model : nil;
+}
+
+- (NSString *)resolvedScreenClassForRequest:(NSDictionary *)request updateCache:(BOOL)updateCache {
+    if (updateCache) [self updateIdentityCacheWithRequest:request];
+    NSDictionary<NSString *, NSString *> *cache = [self readIdentityCache];
+    NSString *screenClass = TMTrimmedRequestString(request, @"screenClass");
+    if (!TMIsValidScreenClass(screenClass)) screenClass = cache[@"screenClass"];
+    if (!TMIsValidScreenClass(screenClass)) {
+        NSString *model = [self resolvedDeviceModelForRequest:request updateCache:NO];
+        if (model.length) screenClass = TMModelScreenClassMap()[model];
+    }
+    return TMIsValidScreenClass(screenClass) ? screenClass : nil;
+}
+
+/// Rewrites one descriptor folder from whichever logical screen class it was
+/// authored for to the device's class: directory/asset names, plist string
+/// references, Wallpaper.plist logicalScreenClass, and productTypes.
+- (BOOL)adaptScreenClassInFolder:(NSString *)folder
+                     targetClass:(NSString *)targetClass
+                     deviceModel:(NSString *)deviceModel
+                      oldClasses:(NSArray<NSString *> *)knownOldClasses
+                         changed:(BOOL *)changed
+                           error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *oldClasses = [NSMutableArray array];
+    for (NSString *c in knownOldClasses) {
+        if (TMIsValidScreenClass(c) && ![c isEqualToString:targetClass] && ![oldClasses containsObject:c]) {
+            [oldClasses addObject:c];
+        }
+    }
+
+    NSArray<NSString *> *relPaths = [[fm subpathsAtPath:folder] sortedArrayUsingSelector:@selector(compare:)];
+    if (!relPaths) relPaths = @[];
+    NSUInteger scanned = 0;
+    for (NSString *rel in relPaths) {
+        if (++scanned > 20000) break;
+        for (NSString *token in TMScreenClassesInString(rel)) {
+            if (![token isEqualToString:targetClass] && ![oldClasses containsObject:token]) {
+                [oldClasses addObject:token];
+            }
+        }
+        NSString *full = [folder stringByAppendingPathComponent:rel];
+        if (!TMPlistCandidate(full) || TMIsDirectory(full)) continue;
+        NSPropertyListFormat format = 0;
+        id plist = TMReadPlistWithFormat(full, &format);
+        if (plist) TMAddScreenClassesFromObject(plist, oldClasses);
+    }
+    [oldClasses removeObject:targetClass];
+
+    BOOL didChange = NO;
+
+    // Deepest paths first so children move before their parent directories are renamed.
+    NSArray<NSString *> *deepestFirst = [relPaths sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSUInteger ca = a.pathComponents.count;
+        NSUInteger cb = b.pathComponents.count;
+        if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
+        return [a compare:b];
+    }];
+
+    for (NSString *rel in deepestFirst) {
+        NSString *name = rel.lastPathComponent;
+        NSString *newName = TMObjectReplacingScreenClasses(name, oldClasses, targetClass);
+        if ([newName isEqualToString:name]) continue;
+        if (!TMIsSafeComponent(newName)) {
+            if (error) *error = TMError(5001, @"Refusing unsafe rewritten name %@", newName);
+            return NO;
+        }
+        NSString *src = [folder stringByAppendingPathComponent:rel];
+        NSString *parentRel = rel.stringByDeletingLastPathComponent;
+        NSString *dst = parentRel.length
+            ? [[folder stringByAppendingPathComponent:parentRel] stringByAppendingPathComponent:newName]
+            : [folder stringByAppendingPathComponent:newName];
+        if (!TMPathInside(dst, folder)) {
+            if (error) *error = TMError(5002, @"Rewritten path escaped descriptor folder.");
+            return NO;
+        }
+        if ([fm fileExistsAtPath:dst]) {
+            if (error) *error = TMError(5003, @"Cannot rename %@ to %@: destination exists.", name, newName);
+            return NO;
+        }
+        NSError *moveErr = nil;
+        if (![fm moveItemAtPath:src toPath:dst error:&moveErr]) {
+            if (error) *error = moveErr ?: TMError(5004, @"Could not rename %@", name);
+            return NO;
+        }
+        didChange = YES;
+    }
+
+    if (oldClasses.count > 0 || targetClass.length > 0) {
+        NSArray<NSString *> *afterPaths = [fm subpathsAtPath:folder] ?: @[];
+        for (NSString *rel in afterPaths) {
+            NSString *full = [folder stringByAppendingPathComponent:rel];
+            if (TMIsDirectory(full) || !TMPlistCandidate(full)) continue;
+            NSPropertyListFormat format = 0;
+            id original = TMReadPlistWithFormat(full, &format);
+            if (!original) continue;
+            id updated = TMObjectReplacingScreenClasses(original, oldClasses, targetClass);
+            BOOL isWallpaperPlist = [full.lastPathComponent isEqualToString:kMarkerWallpaper];
+            if (isWallpaperPlist && [updated isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *dict = [updated mutableCopy];
+                dict[@"logicalScreenClass"] = targetClass;
+                if (TMIsValidDeviceModel(deviceModel)) dict[@"productTypes"] = @[ deviceModel ];
+                updated = dict;
+            }
+            if ([updated isEqual:original]) continue;
+            if (!TMWritePlistPreservingOwnership(updated, full, format)) {
+                if (error) *error = TMError(5005, @"Could not write %@", full.lastPathComponent);
+                return NO;
+            }
+            didChange = YES;
+        }
+    }
+
+    if (changed) *changed = didChange;
+    return YES;
 }
 
 #pragma mark - Descriptor discovery (mirrors AirCard's TendiesEngine rules)
@@ -542,13 +919,13 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
 #pragma mark - Legacy manifest migration
 
-/// Schema v1-v3 installs may carry stale/rewritten suggestion metadata, reused
-/// CAPlayground IDs, or renamed asset directories. Re-key every managed
-/// descriptor folder once with the Pocket Poster rewrite and leave
-/// suggestionMetadata/filenames alone, then mark schema 4. If any write fails
-/// the manifest version stays put so the next request retries.
+/// Schema v1-v3 installs are re-keyed once (Pocket Poster rewrite) and marked
+/// schema 4. Then every install is adapted to the device's logical screen
+/// class (`414w-896h@2x~iphone` etc.) and marked schema 5. Any failure leaves
+/// the schema at the last completed stage so the next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
-    if ([self manifestSchemaVersion] >= kCurrentManifestSchema) return;
+    NSInteger schema = [self manifestSchemaVersion];
+    if (schema >= kCurrentManifestSchema) return;
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
     if (!container) return;
@@ -556,7 +933,6 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     if (!TMIsDirectory(extRoot)) return;
 
     NSMutableArray *manifest = [self loadManifest];
-    NSMutableSet<NSString *> *usedIDs = [self collectDescriptorIdentifiersInExtensionsRoot:extRoot];
     NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *groups = [NSMutableDictionary dictionary];
 
     for (NSDictionary *record in manifest) {
@@ -579,40 +955,99 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         }
     }
 
-    NSUInteger rewritten = 0;
+    BOOL posterBoardDirty = NO;
+    if (schema < 4) {
+        NSMutableSet<NSString *> *usedIDs = [self collectDescriptorIdentifiersInExtensionsRoot:extRoot];
+        NSUInteger rewritten = 0;
+        BOOL failed = NO;
+        for (NSString *folder in [groups.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            NSArray<NSString *> *paths = groups[folder];
+            NSString *oldID = paths.count ? [self numericDescriptorIDInFolder:paths.firstObject] : nil;
+            if (!oldID) continue; // Symbolic descriptor identifiers are not rewritten.
+            NSString *newID = [self freshDescriptorIDAvoiding:usedIDs];
+            if (!newID) {
+                NSLog(@"[tendiesd] migration could not find a free 5-digit identifier for %@", folder);
+                failed = YES;
+                continue;
+            }
+            [usedIDs addObject:newID];
+            NSLog(@"[tendiesd] migration folder=%@ oldID=%@ newID=%@ copies=%lu", folder, oldID, newID, (unsigned long)paths.count);
+            for (NSString *path in paths) {
+                if ([self rewriteIdentifiersInFolder:path newID:newID]) {
+                    rewritten++;
+                } else {
+                    NSLog(@"[tendiesd] migration rewrite failed for %@", path);
+                    failed = YES;
+                }
+            }
+        }
+        if (failed) {
+            NSLog(@"[tendiesd] legacy re-key incomplete; keeping manifest schema at %ld for retry",
+                  (long)[self manifestSchemaVersion]);
+            return;
+        }
+        if (![self saveManifest:manifest version:4]) {
+            NSLog(@"[tendiesd] migration could not save schema 4 manifest");
+            return;
+        }
+        posterBoardDirty = rewritten > 0;
+        schema = 4;
+    }
+
+    if (schema < 4) return;
+
+    NSString *screenClass = [self resolvedScreenClassForRequest:@{} updateCache:NO];
+    NSString *deviceModel = [self resolvedDeviceModelForRequest:@{} updateCache:NO];
+    if (!TMIsValidScreenClass(screenClass)) {
+        NSLog(@"[tendiesd] screen-class migration waiting: device class unknown (model=%@)", deviceModel ?: @"?");
+        if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+        return;
+    }
+
+    NSUInteger adapted = 0;
     BOOL failed = NO;
     for (NSString *folder in [groups.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-        NSArray<NSString *> *paths = groups[folder];
-        NSString *oldID = paths.count ? [self numericDescriptorIDInFolder:paths.firstObject] : nil;
-        if (!oldID) continue; // Symbolic descriptor identifiers are not rewritten.
-        NSString *newID = [self freshDescriptorIDAvoiding:usedIDs];
-        if (!newID) {
-            NSLog(@"[tendiesd] migration could not find a free 5-digit identifier for %@", folder);
-            failed = YES;
-            continue;
-        }
-        [usedIDs addObject:newID];
-        NSLog(@"[tendiesd] migration folder=%@ oldID=%@ newID=%@ copies=%lu", folder, oldID, newID, (unsigned long)paths.count);
-        for (NSString *path in paths) {
-            if ([self rewriteIdentifiersInFolder:path newID:newID]) {
-                rewritten++;
+        for (NSString *path in groups[folder]) {
+            BOOL changed = NO;
+            NSError *adaptErr = nil;
+            if ([self adaptScreenClassInFolder:path
+                                   targetClass:screenClass
+                                   deviceModel:deviceModel
+                                    oldClasses:nil
+                                       changed:&changed
+                                         error:&adaptErr]) {
+                if (changed) adapted++;
             } else {
-                NSLog(@"[tendiesd] migration rewrite failed for %@", path);
+                NSLog(@"[tendiesd] screen-class migration failed for %@: %@", path, TMExtractErrorMessage(adaptErr));
                 failed = YES;
             }
         }
     }
-
     if (failed) {
-        NSLog(@"[tendiesd] migration incomplete; keeping manifest schema at %ld for retry",
-              (long)[self manifestSchemaVersion]);
+        NSLog(@"[tendiesd] screen-class migration incomplete; keeping manifest schema at 4 for retry");
+        if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
         return;
     }
-    if (![self saveManifest:manifest]) {
-        NSLog(@"[tendiesd] migration could not save manifest");
+
+    NSMutableArray *updatedManifest = [NSMutableArray arrayWithCapacity:manifest.count];
+    for (id obj in manifest) {
+        if (![obj isKindOfClass:NSDictionary.class]) {
+            [updatedManifest addObject:obj];
+            continue;
+        }
+        NSMutableDictionary *record = [obj mutableCopy];
+        record[@"screenClass"] = screenClass;
+        if (deviceModel.length) record[@"deviceModel"] = deviceModel;
+        [updatedManifest addObject:record];
+    }
+    if (![self saveManifest:updatedManifest version:kCurrentManifestSchema]) {
+        NSLog(@"[tendiesd] migration could not save schema %ld manifest", (long)kCurrentManifestSchema);
+        if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
         return;
     }
-    if (rewritten > 0) {
+    NSLog(@"[tendiesd] screen-class migration complete schema=%ld target=%@ model=%@ adapted=%lu",
+          (long)kCurrentManifestSchema, screenClass, deviceModel ?: @"?", (unsigned long)adapted);
+    if (posterBoardDirty || adapted > 0) {
         [self reloadPosterBoardForContainer:container];
     }
 }
@@ -763,10 +1198,14 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
 - (NSDictionary *)opDiagnostics {
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
+    NSString *deviceModel = [self resolvedDeviceModelForRequest:@{} updateCache:NO];
+    NSString *screenClass = [self resolvedScreenClassForRequest:@{} updateCache:NO];
     NSMutableDictionary *resp = [@{
         @"ok": @YES,
         @"version": TMDaemonVersion,
         @"manifestSchema": @([self manifestSchemaVersion]),
+        @"deviceModel": deviceModel ?: @"?",
+        @"screenClass": screenClass ?: @"?",
         @"pbFound": @(container != nil),
         @"pbContainer": container ?: [NSNull null]
     } mutableCopy];
@@ -846,14 +1285,6 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
 
 #pragma mark - Log bundle
 
-static NSString *TMTrimmedRequestString(NSDictionary *request, NSString *key) {
-    id value = request[key];
-    if (![value isKindOfClass:NSString.class]) return nil;
-    NSString *s = [(NSString *)value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (s.length > 240) s = [s substringToIndex:240];
-    return s;
-}
-
 static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUInteger maxChars) {
     if (items.count == 0) return @"(none)";
     NSMutableString *out = [NSMutableString string];
@@ -877,13 +1308,14 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     NSString *rawID = [NSString stringWithContentsOfFile:[path stringByAppendingPathComponent:kMarkerDescriptorID]
                                                 encoding:NSUTF8StringEncoding error:nil];
     NSString *markerID = rawID ? [rawID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
-    id userInfo = TMReadPlist([path stringByAppendingPathComponent:kMarkerUserInfo]);
-    NSString *userInfoID = [userInfo isKindOfClass:NSDictionary.class]
-        ? TMDescribePlistValue(((NSDictionary *)userInfo)[@"wallpaperRepresentingIdentifier"]) : @"(missing)";
 
     NSMutableArray<NSString *> *wallpaperIDs = [NSMutableArray array];
+    NSMutableArray<NSString *> *screenClasses = [NSMutableArray array];
+    NSMutableArray<NSString *> *productTypes = [NSMutableArray array];
     NSMutableArray<NSString *> *contentNames = [NSMutableArray array];
+    NSMutableArray<NSString *> *userInfoIDs = [NSMutableArray array];
     NSMutableArray<NSString *> *suggestionStrings = [NSMutableArray array];
+
     NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:path];
     NSUInteger seen = 0;
     for (NSString *rel in enumerator) {
@@ -891,8 +1323,17 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
         if (![rel.lastPathComponent isEqualToString:kMarkerWallpaper]) continue;
         id plist = TMReadPlist([path stringByAppendingPathComponent:rel]);
         if (![plist isKindOfClass:NSDictionary.class]) continue;
-        id ident = ((NSDictionary *)plist)[@"identifier"];
+        NSDictionary *dict = plist;
+        id ident = dict[@"identifier"];
         if (ident) [wallpaperIDs addObject:[NSString stringWithFormat:@"%@=%@", rel.lastPathComponent, TMDescribePlistValue(ident)]];
+        id lsc = dict[@"logicalScreenClass"];
+        if ([lsc isKindOfClass:NSString.class] && ![screenClasses containsObject:lsc]) [screenClasses addObject:lsc];
+        id pts = dict[@"productTypes"];
+        if ([pts isKindOfClass:NSArray.class]) {
+            for (id pt in (NSArray *)pts) {
+                if ([pt isKindOfClass:NSString.class] && ![productTypes containsObject:pt]) [productTypes addObject:pt];
+            }
+        }
     }
 
     id suggestion = TMReadPlist([path stringByAppendingPathComponent:kMarkerSuggestion]);
@@ -920,6 +1361,11 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
         NSString *contentsDir = [[versionsDir stringByAppendingPathComponent:version]
                                  stringByAppendingPathComponent:@"contents"];
         if (!TMIsDirectory(contentsDir)) continue;
+        id userInfo = TMReadPlist([contentsDir stringByAppendingPathComponent:kMarkerUserInfo]);
+        if ([userInfo isKindOfClass:NSDictionary.class]) {
+            id value = ((NSDictionary *)userInfo)[@"wallpaperRepresentingIdentifier"];
+            if (value) [userInfoIDs addObject:[NSString stringWithFormat:@"v%@=%@", version, TMDescribePlistValue(value)]];
+        }
         NSArray<NSString *> *names = [[fm contentsOfDirectoryAtPath:contentsDir error:nil]
                                       sortedArrayUsingSelector:@selector(compare:)];
         for (NSString *name in names) {
@@ -927,11 +1373,27 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             [contentNames addObject:[NSString stringWithFormat:@"v%@/%@", version, name]];
         }
     }
+    if (userInfoIDs.count == 0) {
+        id legacyUserInfo = TMReadPlist([path stringByAppendingPathComponent:kMarkerUserInfo]);
+        if ([legacyUserInfo isKindOfClass:NSDictionary.class]) {
+            id value = ((NSDictionary *)legacyUserInfo)[@"wallpaperRepresentingIdentifier"];
+            if (value) [userInfoIDs addObject:TMDescribePlistValue(value)];
+        }
+    }
 
-    return [NSString stringWithFormat:@"id=%@ userInfo=%@ wallpaper=[%@] suggestion=[%@] contents=[%@] size=%llu",
+    NSString *targetClass = [self resolvedScreenClassForRequest:@{} updateCache:NO];
+    NSString *classText = screenClasses.count ? [screenClasses componentsJoinedByString:@","] : @"(missing)";
+    if (targetClass.length && screenClasses.count && ![screenClasses containsObject:targetClass]) {
+        classText = [classText stringByAppendingFormat:@" MISMATCH(target=%@)", targetClass];
+    }
+    NSString *productText = productTypes.count ? [productTypes componentsJoinedByString:@","] : @"(missing)";
+
+    return [NSString stringWithFormat:@"id=%@ userInfo=%@ wallpaper=[%@] screenClass=%@ productTypes=[%@] suggestion=[%@] contents=[%@] size=%llu",
             markerID.length ? markerID : @"(missing)",
-            userInfoID,
+            userInfoIDs.count ? [userInfoIDs componentsJoinedByString:@","] : @"(missing)",
             TMShortList(wallpaperIDs, 6, 220),
+            classText,
+            productText,
             TMShortList(suggestionStrings, 8, 180),
             TMShortList(contentNames, 6, 260),
             TMDirectorySize(path)];
@@ -983,15 +1445,18 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     NSString *appIOS = TMTrimmedRequestString(request, @"appiOS") ?: @"?";
     NSString *appDevice = TMTrimmedRequestString(request, @"appDevice") ?: @"?";
     NSString *appScreen = TMTrimmedRequestString(request, @"appScreen") ?: @"?";
+    NSString *appScreenClass = TMTrimmedRequestString(request, @"screenClass") ?: @"?";
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     [lines addObject:@"=== Tendies Manager log bundle ==="];
     [lines addObject:[@"generated: " stringByAppendingString:generated]];
-    [lines addObject:[NSString stringWithFormat:@"app: %@ (%@) iOS=%@ device=%@ screen=%@", appVersion, appBuild, appIOS, appDevice, appScreen]];
+    [lines addObject:[NSString stringWithFormat:@"app: %@ (%@) iOS=%@ device=%@ screen=%@ class=%@", appVersion, appBuild, appIOS, appDevice, appScreen, appScreenClass]];
     [lines addObject:[NSString stringWithFormat:@"daemon: %@ device: %@", TMDaemonVersion, TMDeviceSummary()]];
     [lines addObject:@""];
     [lines addObject:@"--- Diagnostics ---"];
     [lines addObject:[NSString stringWithFormat:@"daemon version: %@", diag[@"version"] ?: @"?"]];
+    [lines addObject:[NSString stringWithFormat:@"device model: %@", diag[@"deviceModel"] ?: @"?"]];
+    [lines addObject:[NSString stringWithFormat:@"screen class: %@", diag[@"screenClass"] ?: @"?"]];
     [lines addObject:[NSString stringWithFormat:@"manifest schema: %@", diag[@"manifestSchema"] ?: @"?"]];
     if ([diag[@"pbFound"] boolValue]) {
         [lines addObject:[NSString stringWithFormat:@"PosterBoard container: %@", diag[@"pbContainer"] ?: @"?"]];
@@ -1173,6 +1638,13 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     NSMutableArray<NSString *> *failures = [NSMutableArray array];
     NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
     NSMutableSet<NSString *> *usedIDs = [self collectDescriptorIdentifiersInExtensionsRoot:extRoot];
+    NSString *screenClass = [self resolvedScreenClassForRequest:request updateCache:YES];
+    NSString *deviceModel = [self resolvedDeviceModelForRequest:request updateCache:NO];
+    if (!TMIsValidScreenClass(screenClass)) {
+        screenClass = nil;
+        [warnings addObject:@"Screen class could not be determined; wallpaper was kept in its original screen class."];
+        NSLog(@"[tendiesd] install without screen class: model=%@", deviceModel ?: @"?");
+    }
 
     for (NSDictionary *desc in descriptors) {
         NSString *sourceFolder = desc[@"url"];
@@ -1193,6 +1665,25 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             [targets addObject:kExtCollectionsModern];
         } else if ([ext isEqualToString:kExtMercury] && TMIsDirectory([extRoot stringByAppendingPathComponent:kExtMercuryModern])) {
             [targets addObject:kExtMercuryModern];
+        }
+
+        if (screenClass.length) {
+            BOOL adapted = NO;
+            NSError *adaptErr = nil;
+            if (![self adaptScreenClassInFolder:sourceFolder
+                                    targetClass:screenClass
+                                    deviceModel:deviceModel
+                                     oldClasses:nil
+                                        changed:&adapted
+                                          error:&adaptErr]) {
+                [failures addObject:[NSString stringWithFormat:@"Could not adapt screen class for descriptor %@: %@",
+                                     sourceFolder.lastPathComponent, TMExtractErrorMessage(adaptErr)]];
+                continue;
+            }
+            if (adapted) {
+                NSLog(@"[tendiesd] adapted descriptor screenClass=%@ model=%@ folder=%@",
+                      screenClass, deviceModel ?: @"?", sourceFolder.lastPathComponent);
+            }
         }
 
         NSString *oldID = [self numericDescriptorIDInFolder:sourceFolder];
@@ -1260,14 +1751,16 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     id installedAt = nil;
     NSString *recordID = TMNewUUID();
     NSString *primaryTarget = entries.firstObject[@"extension"];
-    NSDictionary *record = @{
+    NSMutableDictionary *record = [@{
         @"id": recordID,
         @"name": displayName,
         @"source": path.lastPathComponent,
         @"installedAt": @((long long)time(NULL)),
         @"target": primaryTarget,
         @"entries": entries
-    };
+    } mutableCopy];
+    if (screenClass.length) record[@"screenClass"] = screenClass;
+    if (deviceModel.length) record[@"deviceModel"] = deviceModel;
     NSMutableArray *manifest = [self loadManifest];
     [manifest addObject:record];
     if (![self saveManifest:manifest]) {
@@ -1282,16 +1775,19 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     cleanup();
     installedAt = record[@"installedAt"];
 
+    NSMutableDictionary *recordResp = [@{
+        @"id": recordID,
+        @"name": displayName,
+        @"descriptorCount": @(seenFolders.count),
+        @"installedCount": @(entries.count),
+        @"target": primaryTarget,
+        @"installedAt": installedAt
+    } mutableCopy];
+    if (screenClass.length) recordResp[@"screenClass"] = screenClass;
+    if (deviceModel.length) recordResp[@"deviceModel"] = deviceModel;
     NSMutableDictionary *resp = [@{
         @"ok": @YES,
-        @"record": @{
-            @"id": recordID,
-            @"name": displayName,
-            @"descriptorCount": @(seenFolders.count),
-            @"installedCount": @(entries.count),
-            @"target": primaryTarget,
-            @"installedAt": installedAt
-        },
+        @"record": recordResp,
         @"killedPosterBoard": @(killed),
         @"respringRequired": @(killed == 0)
     } mutableCopy];
@@ -1606,6 +2102,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     }
     @synchronized (self) {
         @try {
+            [self updateIdentityCacheWithRequest:request];
             [self migrateLegacyInstallsIfNeeded];
             if ([op isEqualToString:@"status"]) return [self opStatus];
             if ([op isEqualToString:@"diagnostics"]) return [self opDiagnostics];
