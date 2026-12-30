@@ -537,7 +537,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
             NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
             NSMutableString *message = [NSMutableString stringWithFormat:
-                @"“%@” is installed — %@ descriptor%@ added to PosterBoard. It will show up in the wallpaper picker shortly.",
+                @"“%@” is installed — %@ descriptor%@ added to PosterBoard. Respring to refresh the wallpaper picker.",
                 item.name, count, count.integerValue == 1 ? @"" : @"s"];
             NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
             if (warnings.count > 0) {
@@ -545,16 +545,43 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             }
             [s markInstalled];
             [[NSNotificationCenter defaultCenter] postNotificationName:TMInstalledWallpapersDidChangeNotification object:nil];
-            [s showAlertWithTitle:@"Installed" message:message];
+            [s showAlertWithTitle:@"Installed" message:message offerRespring:YES];
         }];
     }];
 }
 
+- (void)performRespring {
+    __weak typeof(self) weakSelf = self;
+    [self.client sendRequestAsync:@{ @"op": @"respring" } completion:^(NSDictionary *resp, NSError *err) {
+        TMWallpaperDetailViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (err || ![resp[@"ok"] boolValue]) {
+            NSString *message = err ? err.localizedDescription
+                : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Could not respring.");
+            [strongSelf showAlertWithTitle:@"Respring Failed" message:message];
+        }
+    }];
+}
+
 - (void)showAlertWithTitle:(NSString *)title message:(nullable NSString *)message {
+    [self showAlertWithTitle:title message:message offerRespring:NO];
+}
+
+- (void)showAlertWithTitle:(NSString *)title
+                   message:(nullable NSString *)message
+             offerRespring:(BOOL)offer {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    if (offer) {
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"Not Now" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Respring" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            [weakSelf performRespring];
+        }]];
+    } else {
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    }
     [self presentViewController:alert animated:YES completion:nil];
 }
 

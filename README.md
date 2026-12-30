@@ -20,10 +20,10 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 
 ## Use
 
-1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly. Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly.
-2. The daemon unpacks it, copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist), applies the ID rewrite/prefs nudge, and restarts PosterBoard.
-3. The wallpaper appears in the iOS wallpaper picker.
-4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Remove All Installed, Reset Collections, and Respring.
+1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly.
+2. The daemon unpacks it, copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist), and re-keys the descriptor with a same-length identifier while preserving the pack's asset filenames and directories.
+3. Tap **Respring** in the install alert (or run it from the `…` menu) to refresh the wallpaper picker. The wallpaper appears under Collections.
+4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Remove All Installed, Refresh Collections (non-destructive; calls `IPSettingsUtilities -setLanguage:`), and Respring.
 
 ## Files on device
 

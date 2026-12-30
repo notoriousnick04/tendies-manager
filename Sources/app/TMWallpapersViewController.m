@@ -1,6 +1,33 @@
 #import "TMWallpapersViewController.h"
 #import "TMClient.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <dlfcn.h>
+#import <string.h>
+
+/// Pocket Poster's live Collections reload: calls IPSettingsUtilities
+/// -setLanguage: with the current AppleLanguages entry so PosterBoard rebuilds
+/// its Collections list without deleting any descriptors or killing PosterBoard.
+static BOOL TMTriggerCollectionsRefresh(void) {
+    Class settings = NSClassFromString(@"IPSettingsUtilities");
+    if (!settings) {
+        void *handle = dlopen("/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard", RTLD_LAZY);
+        if (handle) settings = NSClassFromString(@"IPSettingsUtilities");
+    }
+    if (!settings) return NO;
+    SEL selector = NSSelectorFromString(@"setLanguage:");
+    if (![settings respondsToSelector:selector]) return NO;
+    NSArray<NSString *> *languages = [[NSUserDefaults standardUserDefaults] stringArrayForKey:@"AppleLanguages"];
+    NSString *language = languages.firstObject.length ? languages.firstObject : @"en";
+    NSMethodSignature *signature = [settings methodSignatureForSelector:selector];
+    IMP implementation = [settings methodForSelector:selector];
+    if (!signature || !implementation) return NO;
+    if (signature.methodReturnType && strcmp(signature.methodReturnType, "v") == 0) {
+        ((void (*)(id, SEL, id))implementation)((id)settings, selector, language);
+        return YES;
+    }
+    id result = ((id (*)(id, SEL, id))implementation)((id)settings, selector, language);
+    return result != nil;
+}
 
 @interface TMWallpapersViewController () <UIDocumentPickerDelegate>
 
@@ -112,11 +139,10 @@
     removeAll.attributes = UIMenuElementAttributesDestructive;
     if (!hasManaged) removeAll.attributes |= UIMenuElementAttributesDisabled;
 
-    UIAction *reset = [UIAction actionWithTitle:@"Reset Collections…"
-                                          image:[UIImage systemImageNamed:@"exclamationmark.triangle"]
-                                     identifier:nil
-                                        handler:^(UIAction *a) { [weakSelf confirmResetCollections]; }];
-    reset.attributes = UIMenuElementAttributesDestructive;
+    UIAction *refreshCollections = [UIAction actionWithTitle:@"Refresh Collections"
+                                                       image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"]
+                                                  identifier:nil
+                                                     handler:^(UIAction *a) { [weakSelf performCollectionsRefresh]; }];
 
     UIAction *respring = [UIAction actionWithTitle:@"Respring"
                                              image:[UIImage systemImageNamed:@"arrow.counterclockwise"]
@@ -124,7 +150,7 @@
                                            handler:^(UIAction *a) { [weakSelf confirmRespring]; }];
 
     return [UIMenu menuWithTitle:@""
-                        children:@[ refresh, toggle, removeAll, reset, respring ]];
+                        children:@[ refresh, toggle, removeAll, refreshCollections, respring ]];
 }
 
 - (void)rebuildMenu {
@@ -382,7 +408,7 @@
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         if (self.managedItems.count == 0) return nil;
-        return @"Swipe left on a wallpaper to remove it. PosterBoard restarts after each change.";
+        return @"Swipe left on a wallpaper to remove it. Respring after changes to refresh the wallpaper picker.";
     }
     if (!self.showUnmanaged || self.unmanagedItems.count == 0) return nil;
     return @"These descriptors were not installed by Tendies. Swipe left to delete one directly from PosterBoard.";
@@ -518,13 +544,13 @@
         NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : displayName;
         NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
         NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” is installed — %@ descriptor%@ added to PosterBoard. It will show up in the wallpaper picker shortly.",
+            @"“%@” is installed — %@ descriptor%@ added to PosterBoard. Respring to refresh the wallpaper picker.",
             name, count, count.integerValue == 1 ? @"" : @"s"];
         NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
         if (warnings.count > 0) {
             [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
         }
-        [self_ showAlertWithTitle:@"Installed" message:message];
+        [self_ showAlertWithTitle:@"Installed" message:message offerRespring:YES];
         [self_ reloadList];
     }];
 }
@@ -537,7 +563,7 @@
     NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"this wallpaper";
     NSString *title = managed ? [NSString stringWithFormat:@"Remove “%@”?", name] : @"Delete Descriptor?";
     NSString *message = managed
-        ? @"This deletes the wallpaper's descriptor from PosterBoard and restarts PosterBoard."
+        ? @"This deletes the wallpaper's descriptor from PosterBoard. Respring afterwards to refresh the wallpaper picker."
         : @"This descriptor was not installed by Tendies. Deleting it removes it from PosterBoard directly.";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -571,11 +597,11 @@
         if (errors.count > 0) {
             NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\n%@",
                                  removed, removed.integerValue == 1 ? @"" : @"s", [errors componentsJoinedByString:@"\n"]];
-            [self_ showAlertWithTitle:@"Removed With Issues" message:message];
+            [self_ showAlertWithTitle:@"Removed With Issues" message:message offerRespring:removed.integerValue > 0];
         } else {
-            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. PosterBoard is restarting.",
+            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. Respring to refresh the wallpaper picker.",
                                  removed, removed.integerValue == 1 ? @"" : @"s"];
-            [self_ showAlertWithTitle:@"Removed" message:message];
+            [self_ showAlertWithTitle:@"Removed" message:message offerRespring:YES];
         }
         [self_ reloadList];
     }];
@@ -586,7 +612,7 @@
     NSUInteger count = self.managedItems.count;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Remove All Installed Wallpapers?"
                                                                    message:[NSString stringWithFormat:
-        @"This deletes every wallpaper installed by Tendies (%lu pack%@) and restarts PosterBoard.",
+        @"This deletes every wallpaper installed by Tendies (%lu pack%@). Respring afterwards to refresh the wallpaper picker.",
         (unsigned long)count, count == 1 ? @"" : @"s"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -597,24 +623,33 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-- (void)confirmResetCollections {
+- (void)performCollectionsRefresh {
     if (self.busy) return;
+    [self setBusy:YES text:@"Refreshing Collections…"];
     __weak typeof(self) weakSelf = self;
-    UIAlertController *first = [UIAlertController alertControllerWithTitle:@"Reset Collections?"
-                                                                   message:@"This deletes every descriptor in PosterBoard's Collections store — including stock wallpapers and anything not installed by Tendies — then restarts PosterBoard."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [first addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [first addAction:[UIAlertAction actionWithTitle:@"Continue" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        UIAlertController *second = [UIAlertController alertControllerWithTitle:@"Are You Sure?"
-                                                                        message:@"This cannot be undone."
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [second addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [second addAction:[UIAlertAction actionWithTitle:@"Reset Collections" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *b) {
-            [weakSelf performResetScope:@"collections" busyText:@"Resetting Collections…" successTitle:@"Collections Reset"];
-        }]];
-        [weakSelf presentViewController:second animated:YES completion:nil];
-    }]];
-    [self presentViewController:first animated:YES completion:nil];
+    [self.client sendRequestAsync:@{ @"op": @"reset", @"scope": @"collections" }
+                       completion:^(NSDictionary *resp, NSError *err) {
+        TMWallpapersViewController *self_ = weakSelf;
+        if (!self_) return;
+        if (err || ![resp[@"ok"] boolValue]) {
+            [self_ setBusy:NO text:nil];
+            NSString *message = err ? err.localizedDescription
+                : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.");
+            [self_ showAlertWithTitle:@"Refresh Failed" message:message];
+            return;
+        }
+        BOOL triggered = TMTriggerCollectionsRefresh();
+        [self_ setBusy:NO text:nil];
+        if (triggered) {
+            [self_ showAlertWithTitle:@"Collections Refreshed"
+                              message:@"PosterBoard was asked to reload its Collections."];
+        } else {
+            [self_ showAlertWithTitle:@"Refresh Unavailable"
+                              message:@"This iOS build did not accept the live Collections refresh. Use Respring to refresh the wallpaper picker."
+                       offerRespring:YES];
+        }
+        [self_ reloadList];
+    }];
 }
 
 - (void)performResetScope:(NSString *)scope busyText:(NSString *)busyText successTitle:(NSString *)successTitle {
@@ -635,10 +670,27 @@
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
-        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. PosterBoard is restarting.",
+        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. Respring to refresh the wallpaper picker.",
                              removed, removed.integerValue == 1 ? @"" : @"s"];
-        [self_ showAlertWithTitle:successTitle message:message];
+        [self_ showAlertWithTitle:successTitle message:message offerRespring:removed.integerValue > 0];
         [self_ reloadList];
+    }];
+}
+
+- (void)performRespring {
+    if (self.busy) return;
+    [self setBusy:YES text:@"Respringing…"];
+    __weak typeof(self) weakSelf = self;
+    [self.client sendRequestAsync:@{ @"op": @"respring" } completion:^(NSDictionary *resp, NSError *err) {
+        TMWallpapersViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (err || ![resp[@"ok"] boolValue]) {
+            [strongSelf setBusy:NO text:nil];
+            NSString *message = err ? err.localizedDescription
+                : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Could not respring.");
+            [strongSelf showAlertWithTitle:@"Respring Failed" message:message];
+        }
+        // On success SpringBoard is dying; wait to be killed rather than clearing the HUD.
     }];
 }
 
@@ -650,19 +702,7 @@
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"Respring" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        TMWallpapersViewController *self_ = weakSelf;
-        if (!self_) return;
-        [self_ setBusy:YES text:@"Respringing…"];
-        [self_.client sendRequestAsync:@{ @"op": @"respring" } completion:^(NSDictionary *resp, NSError *err) {
-            TMWallpapersViewController *s = weakSelf;
-            if (!s) return;
-            if (!err && resp && ![resp[@"ok"] boolValue]) {
-                [s setBusy:NO text:nil];
-                NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Could not respring.";
-                [s showAlertWithTitle:@"Respring Failed" message:message];
-            }
-            // On success SpringBoard is dying; wait to be killed rather than clearing the HUD.
-        }];
+        [weakSelf performRespring];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -670,11 +710,25 @@
 #pragma mark - Alerts
 
 - (void)showAlertWithTitle:(NSString *)title message:(nullable NSString *)message {
+    [self showAlertWithTitle:title message:message offerRespring:NO];
+}
+
+- (void)showAlertWithTitle:(NSString *)title
+                   message:(nullable NSString *)message
+             offerRespring:(BOOL)offer {
     void (^present)(void) = ^{
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        if (offer) {
+            __weak typeof(self) weakSelf = self;
+            [alert addAction:[UIAlertAction actionWithTitle:@"Not Now" style:UIAlertActionStyleCancel handler:nil]];
+            [alert addAction:[UIAlertAction actionWithTitle:@"Respring" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [weakSelf performRespring];
+            }]];
+        } else {
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        }
         [self presentViewController:alert animated:YES completion:nil];
     };
     if ([NSThread isMainThread]) present();
