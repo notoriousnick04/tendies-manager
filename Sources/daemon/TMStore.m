@@ -11,7 +11,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.19";
+NSString *const TMDaemonVersion = @"1.4.20";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -654,16 +654,19 @@ static BOOL TMStripLiquidGlassFromMainCAMLPreservingOwnership(NSString *mainPath
         if (cut.length <= updated.length) [updated deleteCharactersInRange:cut];
     }
 
-    NSString *statePattern = @"<LKStateSetValue\\b[^>]*targetId=\"([^\"]+)\"[^>]*>.*?</LKStateSetValue>";
-    NSRegularExpression *stateRegex = [NSRegularExpression regularExpressionWithPattern:statePattern options:dotall error:nil];
-    for (NSInteger i = (NSInteger)[stateRegex numberOfMatchesInString:updated options:0 range:NSMakeRange(0, updated.length)] - 1; i >= 0; i--) {
-        NSTextCheckingResult *m = [stateRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)][(NSUInteger)i];
-        NSString *target = [updated substringWithRange:[m rangeAtIndex:1]];
-        if (![glassIDs containsObject:target]) continue;
-        NSRange r = m.range;
-        NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
-        NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
-        [updated deleteCharactersInRange:NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location)];
+    if (glassIDs.count > 0) {
+        NSString *statePattern = @"<LKStateSetValue\\b[^>]*targetId=\"([^\"]+)\"[^>]*>.*?</LKStateSetValue>";
+        NSRegularExpression *stateRegex = [NSRegularExpression regularExpressionWithPattern:statePattern options:dotall error:nil];
+        NSArray<NSTextCheckingResult *> *stateMatches = [stateRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)];
+        for (NSInteger i = (NSInteger)stateMatches.count - 1; i >= 0; i--) {
+            NSTextCheckingResult *m = stateMatches[(NSUInteger)i];
+            NSString *target = [updated substringWithRange:[m rangeAtIndex:1]];
+            if (![glassIDs containsObject:target]) continue;
+            NSRange r = m.range;
+            NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
+            NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
+            [updated deleteCharactersInRange:NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location)];
+        }
     }
 
     // Empty <modules/> is another unsupported iOS 26 document section.
