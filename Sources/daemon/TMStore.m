@@ -9,14 +9,14 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.17";
+NSString *const TMDaemonVersion = @"1.4.18";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 11;
+static const NSInteger kCurrentManifestSchema = 13;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -672,6 +672,257 @@ static BOOL TMStripLiquidGlassFromMainCAMLPreservingOwnership(NSString *mainPath
     if (!removed) return YES;
     if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
     if (changed) *changed = YES;
+    return YES;
+}
+
+static NSUInteger TMTagEnd(NSString *text, NSUInteger lt, NSUInteger limit) {
+    BOOL inSingle = NO, inDouble = NO;
+    for (NSUInteger i = lt + 1; i < limit; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c == '\'' && !inDouble) inSingle = !inSingle;
+        else if (c == '"' && !inSingle) inDouble = !inDouble;
+        else if (c == '>' && !inSingle && !inDouble) return i;
+    }
+    return NSNotFound;
+}
+
+// Finds the byte range of the next <CALayer .../> or <CALayer ...>...</CALayer>
+// element at or after start, tracking nested CALayer depth.
+static NSRange TMNextCALayerNode(NSString *text, NSUInteger start) {
+    NSUInteger len = text.length;
+    NSUInteger scan = start;
+    NSRange open = [text rangeOfString:@"<CALayer" options:0 range:NSMakeRange(scan, len - scan)];
+    if (open.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
+    NSUInteger nameEnd = NSMaxRange(open);
+    if (nameEnd < len) {
+        unichar c = [text characterAtIndex:nameEnd];
+        if (!(c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/'))
+            return TMNextCALayerNode(text, nameEnd);
+    }
+    NSUInteger tagEnd = TMTagEnd(text, open.location, len);
+    if (tagEnd == NSNotFound) return NSMakeRange(NSNotFound, 0);
+    NSUInteger p = tagEnd;
+    while (p > open.location && ([text characterAtIndex:p - 1] == ' ' || [text characterAtIndex:p - 1] == '\t' ||
+                                 [text characterAtIndex:p - 1] == '\n' || [text characterAtIndex:p - 1] == '\r')) p--;
+    if (p > open.location && [text characterAtIndex:p - 1] == '/') {
+        return NSMakeRange(open.location, tagEnd - open.location + 1);
+    }
+    NSInteger depth = 1;
+    NSUInteger cursor = tagEnd + 1;
+    while (depth > 0 && cursor < len) {
+        NSRange nextOpen = [text rangeOfString:@"<CALayer" options:0 range:NSMakeRange(cursor, len - cursor)];
+        NSRange nextClose = [text rangeOfString:@"</CALayer>" options:0 range:NSMakeRange(cursor, len - cursor)];
+        if (nextClose.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
+        BOOL openFirst = nextOpen.location != NSNotFound && nextOpen.location < nextClose.location;
+        if (openFirst) {
+            NSUInteger oe = NSMaxRange(nextOpen);
+            BOOL valid = oe < len;
+            if (valid) {
+                unichar c = [text characterAtIndex:oe];
+                valid = (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/');
+            }
+            if (valid) {
+                NSUInteger nestedTagEnd = TMTagEnd(text, nextOpen.location, len);
+                if (nestedTagEnd == NSNotFound) return NSMakeRange(NSNotFound, 0);
+                NSUInteger q = nestedTagEnd;
+                while (q > nextOpen.location && ([text characterAtIndex:q - 1] == ' ' || [text characterAtIndex:q - 1] == '\t' ||
+                                                 [text characterAtIndex:q - 1] == '\n' || [text characterAtIndex:q - 1] == '\r')) q--;
+                BOOL nestedSelfClosing = q > nextOpen.location && [text characterAtIndex:q - 1] == '/';
+                if (!nestedSelfClosing) depth++;
+                cursor = nestedTagEnd + 1;
+            } else {
+                cursor = oe;
+            }
+        } else {
+            depth--;
+            cursor = NSMaxRange(nextClose);
+            if (depth == 0) return NSMakeRange(open.location, cursor - open.location);
+        }
+    }
+    return NSMakeRange(NSNotFound, 0);
+}
+
+static NSDictionary<NSString *, NSString *> *TMXMLAttributes(NSString *tag) {
+    NSMutableDictionary<NSString *, NSString *> *attrs = [NSMutableDictionary dictionary];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"([A-Za-z0-9_.:-]+)=\"([^\"]*)\"" options:0 error:nil];
+    for (NSTextCheckingResult *m in [re matchesInString:tag options:0 range:NSMakeRange(0, tag.length)]) {
+        if (m.numberOfRanges < 3) continue;
+        NSString *key = [tag substringWithRange:[m rangeAtIndex:1]];
+        NSString *val = [tag substringWithRange:[m rangeAtIndex:2]];
+        attrs[key] = val;
+    }
+    return attrs;
+}
+
+static NSArray<NSString *> *TMNumericComponents(NSString *value) {
+    if (!value.length) return @[];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *p in [value componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]) {
+        if (p.length) [parts addObject:p];
+    }
+    return parts;
+}
+
+// Collections packs built with CAPlayground sometimes put a full-screen opaque
+// backdrop layer in the Floating plane. PosterBoard composites that plane above
+// the lock-screen clock, hiding the clock (Checkr1n's Basic Layer 1). Relocate
+// such backdrop-only layers into the Background plane and drop their Floating
+// state references; artwork layers in Floating stay untouched and still draw
+// above the moved backdrop.
+static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSString *backgroundPath, BOOL *changed) {
+    NSData *fData = [NSData dataWithContentsOfFile:floatingPath];
+    NSData *bData = [NSData dataWithContentsOfFile:backgroundPath];
+    if (!fData || !bData || fData.length > 32u * 1024u * 1024u || bData.length > 32u * 1024u * 1024u) return YES;
+    NSString *fText = [[NSString alloc] initWithData:fData encoding:NSUTF8StringEncoding];
+    NSString *bText = [[NSString alloc] initWithData:bData encoding:NSUTF8StringEncoding];
+    if (!fText.length || !bText.length) return YES;
+
+    NSRange rootRange = TMNextCALayerNode(fText, 0);
+    if (rootRange.location == NSNotFound) return YES;
+    NSString *rootNode = [fText substringWithRange:rootRange];
+    NSUInteger rootTagEnd = TMTagEnd(rootNode, 0, rootNode.length);
+    if (rootTagEnd == NSNotFound) return YES;
+    NSDictionary *rootAttrs = TMXMLAttributes([rootNode substringToIndex:rootTagEnd + 1]);
+    NSArray<NSString *> *canvasParts = TMNumericComponents(rootAttrs[@"bounds"]);
+    if (canvasParts.count < 4) return YES;
+    double canvasW = [canvasParts[2] doubleValue];
+    double canvasH = [canvasParts[3] doubleValue];
+    if (canvasW <= 0 || canvasH <= 0) return YES;
+
+    NSMutableString *fMut = [fText mutableCopy];
+    NSMutableString *bMut = [bText mutableCopy];
+    BOOL movedAny = NO;
+    NSInteger guard = 0;
+    while (guard++ < 64) {
+        NSRange searchRange = NSMakeRange(0, fMut.length);
+        NSDictionary *candidate = nil;
+        while (searchRange.location < fMut.length) {
+            NSRange nr = TMNextCALayerNode(fMut, searchRange.location);
+            if (nr.location == NSNotFound) break;
+            NSUInteger elemTagEnd = TMTagEnd(fMut, nr.location, NSMaxRange(nr));
+            NSUInteger resume = elemTagEnd == NSNotFound ? NSMaxRange(nr) : elemTagEnd + 1;
+            searchRange = NSMakeRange(resume, fMut.length - resume);
+            NSString *node = [fMut substringWithRange:nr];
+            NSUInteger tagEnd = TMTagEnd(node, 0, node.length);
+            if (tagEnd == NSNotFound) continue;
+            NSString *openTag = [node substringToIndex:tagEnd + 1];
+            NSDictionary *attrs = TMXMLAttributes(openTag);
+            NSString *ident = attrs[@"id"];
+            if (!ident.length) continue;
+            if ([ident isEqualToString:@"__capRootLayer__"]) continue;
+            if ([node rangeOfString:@"<sublayers"].location != NSNotFound) continue;
+            if ([node rangeOfString:@"<contents"].location != NSNotFound) continue;
+            if ([node rangeOfString:@"<CGImage"].location != NSNotFound) continue;
+            NSArray<NSString *> *bounds = TMNumericComponents(attrs[@"bounds"]);
+            NSArray<NSString *> *pos = TMNumericComponents(attrs[@"position"]);
+            if (bounds.count < 4 || pos.count < 2) continue;
+            double w = [bounds[2] doubleValue], h = [bounds[3] doubleValue];
+            double px = [pos[0] doubleValue], py = [pos[1] doubleValue];
+            if (fabs(w - canvasW) > 1.0 || fabs(h - canvasH) > 1.0) continue;
+            if (fabs(px - canvasW / 2.0) > 2.0 || fabs(py - canvasH / 2.0) > 2.0) continue;
+            double opacity = attrs[@"opacity"] ? [attrs[@"opacity"] doubleValue] : 1.0;
+            if (opacity < 0.5) continue;
+            NSArray<NSString *> *bg = TMNumericComponents(attrs[@"backgroundColor"]);
+            if (bg.count < 3) continue;
+            if (bg.count >= 4 && [bg[3] doubleValue] < 0.9) continue;
+            if ([bMut rangeOfString:[NSString stringWithFormat:@"id=\"%@\"", ident]].location != NSNotFound) continue;
+            candidate = @{ @"id": ident, @"range": [NSValue valueWithRange:nr], @"node": node };
+            break;
+        }
+        if (!candidate) break;
+        NSString *ident = candidate[@"id"];
+        NSRange nr = [candidate[@"range"] rangeValue];
+        NSString *node = candidate[@"node"];
+
+        NSRange statePatternSearch = [bMut rangeOfString:@"</sublayers>"];
+        if (statePatternSearch.location == NSNotFound) break;
+        NSRange bLineStart = [bMut lineRangeForRange:NSMakeRange(statePatternSearch.location, 0)];
+        NSRange closeName = [bMut rangeOfString:@"</sublayers>" options:0 range:NSMakeRange(bLineStart.location, bMut.length - bLineStart.location)];
+        if (closeName.location == NSNotFound) break;
+        NSString *indent = [bMut substringWithRange:NSMakeRange(bLineStart.location, closeName.location - bLineStart.location)];
+        if (indent.length > 40 || [indent rangeOfString:@"<"].location != NSNotFound) indent = @"      ";
+        NSString *insertion = [NSString stringWithFormat:@"%@%@\n", indent, node];
+        [bMut insertString:insertion atIndex:bLineStart.location];
+
+        // Remove the original node line(s) from Floating.
+        NSRange lineStart = [fMut lineRangeForRange:NSMakeRange(nr.location, 0)];
+        NSRange lineEnd = [fMut lineRangeForRange:NSMakeRange(NSMaxRange(nr) - 1, 0)];
+        NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
+        if (cut.length <= fMut.length) [fMut deleteCharactersInRange:cut];
+
+        // Drop every Floating state and transition keyed to the moved layer.
+        NSString *escaped = [NSRegularExpression escapedPatternForString:ident];
+        NSArray<NSString *> *patterns = @[
+            [NSString stringWithFormat:@"<LKStateSetValue\\b[^>]*targetId=\"%@\"[^>]*>.*?</LKStateSetValue>", escaped],
+            [NSString stringWithFormat:@"<LKStateTransitionElement\\b[^>]*targetId=\"%@\"[^>]*>.*?</LKStateTransitionElement>", escaped]
+        ];
+        for (NSString *pattern in patterns) {
+            NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:pattern
+                                                                                 options:NSRegularExpressionDotMatchesLineSeparators error:nil];
+            NSInteger refGuard = 0;
+            while (refGuard++ < 64) {
+                NSTextCheckingResult *m = [re firstMatchInString:fMut options:0 range:NSMakeRange(0, fMut.length)];
+                if (!m) break;
+                NSRange r = m.range;
+                NSRange ls = [fMut lineRangeForRange:NSMakeRange(r.location, 0)];
+                NSRange le = [fMut lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
+                NSRange rc = NSMakeRange(ls.location, NSMaxRange(le) - ls.location);
+                if (rc.length > fMut.length) break;
+                [fMut deleteCharactersInRange:rc];
+            }
+        }
+        movedAny = YES;
+    }
+    if (!movedAny) return YES;
+    if (!TMWriteDataPreservingOwnership([fMut dataUsingEncoding:NSUTF8StringEncoding], floatingPath)) return NO;
+    if (!TMWriteDataPreservingOwnership([bMut dataUsingEncoding:NSUTF8StringEncoding], backgroundPath)) return NO;
+    if (changed) *changed = YES;
+    return YES;
+}
+
+/// Applies the Floating-plane occluder relocation to every LayeredAnimation
+/// variant in one .wallpaper bundle. Used for both Collections descriptors and
+/// the per-poster configuration copies PosterBoard actually renders.
+static BOOL TMMoveOpaqueFloatingLayersInWallpaperBundle(NSString *bundlePath,
+                                                         NSString *label,
+                                                         BOOL *changed,
+                                                         NSError **error) {
+    id plist = TMReadPlist([bundlePath stringByAppendingPathComponent:kMarkerWallpaper]);
+    if (![plist isKindOfClass:NSDictionary.class]) return YES;
+    NSDictionary *wp = plist;
+    id assetsObj = wp[@"assets"];
+    if (![assetsObj isKindOfClass:NSDictionary.class]) return YES;
+    NSDictionary *assets = assetsObj;
+    for (id groupKey in assets) {
+        id groupObj = assets[groupKey];
+        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *group = groupObj;
+        for (id variantKey in group) {
+            id variantObj = group[variantKey];
+            if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *variant = variantObj;
+            if (![variant[@"type"] isEqual:@"LayeredAnimation"]) continue;
+            id flObj = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+            id bgObj = variant[@"backgroundAnimationFileName"];
+            if (![flObj isKindOfClass:NSString.class] || ![bgObj isKindOfClass:NSString.class]) continue;
+            NSString *fl = flObj, *bg = bgObj;
+            if (!TMIsSafeComponent(fl) || !TMIsSafeComponent(bg)) continue;
+            NSString *floatingDir = [bundlePath stringByAppendingPathComponent:fl];
+            NSString *backgroundDir = [bundlePath stringByAppendingPathComponent:bg];
+            if (!TMIsDirectory(floatingDir) || !TMIsDirectory(backgroundDir)) continue;
+            NSString *floatingCAML = [floatingDir stringByAppendingPathComponent:@"main.caml"];
+            NSString *backgroundCAML = [backgroundDir stringByAppendingPathComponent:@"main.caml"];
+            BOOL occluderChanged = NO;
+            if (!TMMoveOpaqueFloatingLayersToBackground(floatingCAML, backgroundCAML, &occluderChanged)) {
+                if (error) *error = TMError(7014, @"Could not relocate Floating backdrop layer in %@", fl);
+                return NO;
+            }
+            if (occluderChanged) {
+                if (changed) *changed = YES;
+                NSLog(@"[tendiesd] relocated Floating backdrop label=%@ plane=%@", label ?: @"?", fl);
+            }
+        }
+    }
     return YES;
 }
 
@@ -2028,6 +2279,14 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                         if (stateChanged) didChange = YES;
                     }
                 }
+                BOOL occluderChanged = NO;
+                NSError *occluderErr = nil;
+                if (!TMMoveOpaqueFloatingLayersInWallpaperBundle(currentBundlePath, folder.lastPathComponent,
+                                                                  &occluderChanged, &occluderErr)) {
+                    if (error) *error = occluderErr ?: TMError(7014, @"Could not relocate Floating backdrop layer");
+                    return NO;
+                }
+                if (occluderChanged) didChange = YES;
             }
         }
 
@@ -2070,6 +2329,118 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         }
     }
 
+    if (changed) *changed = didChange;
+    return YES;
+}
+
+/// Applies the opaque Floating-plane relocation to the per-poster
+/// configuration copies PosterBoard actually renders. Normalizing a descriptor
+/// alone does not update an already-selected configuration (Checkr1n's clock
+/// stayed hidden until its configuration copy was fixed too).
+- (BOOL)relocateOpaqueFloatingBackdropsInConfigurationsForRecords:(NSArray *)records
+                                                   extensionsRoot:(NSString *)extRoot
+                                                          changed:(BOOL *)changed
+                                                            error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!TMIsDirectory(extRoot)) return YES;
+    NSMutableSet<NSString *> *managedIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *managedExtensions = [NSMutableSet set];
+    for (id recObj in records) {
+        if (![recObj isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *record = recObj;
+        NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+        for (id entryObj in entries) {
+            if (![entryObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *entry = entryObj;
+            NSString *ext = entry[@"extension"];
+            NSString *folder = entry[@"folder"];
+            if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+            if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+            [managedExtensions addObject:ext];
+            NSString *descPath = [[[extRoot stringByAppendingPathComponent:ext]
+                                   stringByAppendingPathComponent:@"descriptors"]
+                                  stringByAppendingPathComponent:folder];
+            if (!TMPathInside(descPath, extRoot) || !TMIsDirectory(descPath)) continue;
+            NSString *raw = [NSString stringWithContentsOfFile:
+                             [descPath stringByAppendingPathComponent:kMarkerDescriptorID]
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            NSString *token = TMNumericToken(raw);
+            if (token) {
+                [managedIDs addObject:token];
+                continue;
+            }
+            NSString *versionsDir = [descPath stringByAppendingPathComponent:@"versions"];
+            for (NSString *ver in TMNumericSubdirectories(versionsDir)) {
+                NSString *contentsDir = [[versionsDir stringByAppendingPathComponent:ver]
+                                         stringByAppendingPathComponent:@"contents"];
+                id ui = TMReadPlist([contentsDir stringByAppendingPathComponent:kMarkerUserInfo]);
+                if ([ui isKindOfClass:NSDictionary.class]) {
+                    token = TMNumericToken(((NSDictionary *)ui)[@"wallpaperRepresentingIdentifier"]);
+                    if (token) { [managedIDs addObject:token]; break; }
+                }
+                for (NSString *bundle in TMWallpaperBundlesInContents(contentsDir)) {
+                    id wp = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+                    if (![wp isKindOfClass:NSDictionary.class]) continue;
+                    token = TMNumericToken(((NSDictionary *)wp)[@"identifier"]);
+                    if (token) { [managedIDs addObject:token]; break; }
+                }
+                if (token) break;
+            }
+        }
+    }
+    if (managedIDs.count == 0) return YES;
+
+    BOOL didChange = NO;
+    NSArray<NSString *> *extensions = [[fm contentsOfDirectoryAtPath:extRoot error:nil]
+                                       sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSUInteger extSeen = 0;
+    for (NSString *ext in extensions) {
+        if (++extSeen > 128 || [ext hasPrefix:@"."] || !TMIsSafeExtension(ext)) continue;
+        if (![managedExtensions containsObject:ext]) continue;
+        NSString *configsRoot = [[extRoot stringByAppendingPathComponent:ext]
+                                 stringByAppendingPathComponent:@"configurations"];
+        if (!TMIsDirectory(configsRoot)) continue;
+        NSArray<NSString *> *configFolders = [[fm contentsOfDirectoryAtPath:configsRoot error:nil]
+                                              sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        NSUInteger configSeen = 0;
+        for (NSString *cfg in configFolders) {
+            if (++configSeen > 256 || [cfg hasPrefix:@"."] || !TMIsSafeComponent(cfg)) continue;
+            NSString *cfgPath = [configsRoot stringByAppendingPathComponent:cfg];
+            if (!TMPathInside(cfgPath, configsRoot) || !TMIsDirectory(cfgPath)) continue;
+            NSString *versionsDir = [cfgPath stringByAppendingPathComponent:@"versions"];
+            NSArray<NSString *> *versions = TMNumericSubdirectories(versionsDir);
+            NSUInteger versionSeen = 0;
+            for (NSString *ver in versions) {
+                if (++versionSeen > 16) break;
+                NSString *contentsDir = [[versionsDir stringByAppendingPathComponent:ver]
+                                         stringByAppendingPathComponent:@"contents"];
+                if (!TMIsDirectory(contentsDir)) continue;
+                NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contentsDir);
+                if (bundles.count == 0) continue;
+                BOOL managed = NO;
+                id ui = TMReadPlist([contentsDir stringByAppendingPathComponent:kMarkerUserInfo]);
+                if ([ui isKindOfClass:NSDictionary.class]) {
+                    NSString *tok = TMNumericToken(((NSDictionary *)ui)[@"wallpaperRepresentingIdentifier"]);
+                    if (tok && [managedIDs containsObject:tok]) managed = YES;
+                }
+                if (!managed) {
+                    for (NSString *bundle in bundles) {
+                        id wp = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+                        if (![wp isKindOfClass:NSDictionary.class]) continue;
+                        NSString *tok = TMNumericToken(((NSDictionary *)wp)[@"identifier"]);
+                        if (tok && [managedIDs containsObject:tok]) { managed = YES; break; }
+                    }
+                }
+                if (!managed) continue;
+                NSString *label = [NSString stringWithFormat:@"configuration=%@", cfg];
+                for (NSString *bundle in bundles) {
+                    BOOL bundleChanged = NO;
+                    if (!TMMoveOpaqueFloatingLayersInWallpaperBundle(bundle, label, &bundleChanged, error)) return NO;
+                    if (bundleChanged) didChange = YES;
+                }
+            }
+        }
+    }
     if (changed) *changed = didChange;
     return YES;
 }
@@ -2130,8 +2501,13 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 /// re-runs normalization and repairs archives written from the wrong provider
 /// (a valid but `$null`-named archive) with a complete stock Collections
 /// template carrying the managed wallpaper's display name, then refreshes
-/// PosterBoard. Any failure leaves the schema at the last completed stage so
-/// the next request retries.
+/// PosterBoard. Schema 12 relocates full-screen opaque Floating-plane
+/// backdrop layers into the Background plane so PosterBoard's lock-screen
+/// clock is not hidden beneath them (Checkr1n). Schema 13 applies the same
+/// relocation to the per-poster configuration copies PosterBoard renders,
+/// since descriptor normalization alone does not update an already-selected
+/// poster. Any failure leaves the schema at the last completed stage so the
+/// next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -2379,6 +2755,26 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             return;
         }
     }
+    if (schema < 13) {
+        BOOL configChanged = NO;
+        NSError *configErr = nil;
+        if (![self relocateOpaqueFloatingBackdropsInConfigurationsForRecords:updatedManifest
+                                                               extensionsRoot:extRoot
+                                                                      changed:&configChanged
+                                                                        error:&configErr]) {
+            NSLog(@"[tendiesd] configuration backdrop relocation failed: %@", TMExtractErrorMessage(configErr));
+            NSInteger retrySchema = MAX(schema, (NSInteger)12);
+            if (![self saveManifest:updatedManifest version:retrySchema]) {
+                NSLog(@"[tendiesd] could not save intermediate schema %ld manifest", (long)retrySchema);
+            }
+            if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+            return;
+        }
+        if (configChanged) {
+            posterBoardDirty = YES;
+            NSLog(@"[tendiesd] relocated Floating backdrops in active configuration copies");
+        }
+    }
     if (![self saveManifest:updatedManifest version:kCurrentManifestSchema]) {
         NSLog(@"[tendiesd] migration could not save schema %ld manifest", (long)kCurrentManifestSchema);
         if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
@@ -2525,8 +2921,12 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     [self updatePosterBoardPreferencesForContainer:container];
     int killed = TMKillProcessesNamed(@"PosterBoard");
     NSUInteger cleared = [self clearGalleryCacheInContainer:container];
-    NSLog(@"[tendiesd] PosterBoard prefs refreshed; killed %d PosterBoard process(es); cleared %lu GalleryCache item(s)",
-          killed, (unsigned long)cleared);
+    // The live lock screen is rendered by the CollectionsPoster extension
+    // process already holding the old configuration in memory; killing
+    // PosterBoard alone leaves it stale until a manual respring.
+    int collectionsKilled = TMKillProcessesNamed(@"CollectionsPoster");
+    NSLog(@"[tendiesd] PosterBoard prefs refreshed; killed %d PosterBoard and %d CollectionsPoster process(es); cleared %lu GalleryCache item(s)",
+          killed, collectionsKilled, (unsigned long)cleared);
     return killed;
 }
 

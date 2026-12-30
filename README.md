@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.17 (build 27)**, manifest schema 11.
+Current release: **1.4.18 (build 28)**, manifest schema 13.
 
 ## Install (Sileo)
 
@@ -24,10 +24,10 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 
 1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly.
 2. The daemon unpacks it, selects the target provider from suggestion metadata or the top-level descriptor container (`video-descriptor` goes to Photos, `descriptor/VideoCAML` and other Collections descriptors stay in Collections), adapts each descriptor to the device's logical screen class (for example `414w-896h@2x~iphone` on iPhone 11): it rewrites `logicalScreenClass`, `Wallpaper.plist` asset filename references, matching directory/asset names, `productTypes`, and `userInfo` references. It also copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist) and re-keys it with a fresh five-digit identifier — `descriptor.identifier`, `userInfo.wallpaperRepresentingIdentifier`, and `Wallpaper.plist`'s top-level `identifier`.
-3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard. Install and remove no longer call `IPSettingsUtilities -setLanguage:` automatically; that heavy locale refresh now runs only when you explicitly tap **Refresh Collections**. Respring `SIGKILL`s SpringBoard first (launchd restarts it immediately) and falls back to `launchctl kickstart -k`; both the method and elapsed time are logged. If a wallpaper does not appear under **Add New Wallpaper → Collections**, tap **Refresh Collections** in the `…` menu or reboot.
+3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard and the CollectionsPoster extension so the active lock screen refreshes immediately. Install and remove no longer call `IPSettingsUtilities -setLanguage:` automatically; that heavy locale refresh now runs only when you explicitly tap **Refresh Collections**. Respring `SIGKILL`s SpringBoard first (launchd restarts it immediately) and falls back to `launchctl kickstart -k`; both the method and elapsed time are logged. If a wallpaper does not appear under **Add New Wallpaper → Collections**, tap **Refresh Collections** in the `…` menu or reboot.
 4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Diagnostics, Auto Report (`<status>`)…, Send Logs to Dev…, Remove All Installed, Refresh Collections, and Respring. Community installs show byte progress while downloading.
 
-## Manifest migration (schema 10)
+## Manifest migration (schema 13)
 
 Older 1.4.x installs are repaired automatically on the next request:
 
@@ -38,6 +38,9 @@ Older 1.4.x installs are repaired automatically on the next request:
 - **Schema 8** — repairs converted descriptors: iOS 26 Marble/Lavender `ParameterizedCA` templates are converted to the legacy `Chip`/`LayeredAnimation` shape with both Background and synthesized transparent Floating planes, `appearanceAware` enabled, default prominent colors, standard Locked/Unlock/Sleep CA state blocks, and canonical looping index metadata.
 - **Schema 9** — adds the Collections contents marker `com.apple.posterkit.provider.contents.galleryOptions` to every managed descriptor version folder. The 1.4.11 implementation scanned every provider alphabetically and could copy EmojiPoster's 760-byte archive with a null display-name key.
 - **Schema 10** — re-runs normalization and rewrites any galleryOptions archive that lacks a real display-name object. The template scan now only reads stock descriptors inside `com.apple.WallpaperKit.CollectionsPoster` (then the modern Collections extension), skips every managed descriptor path from the manifest, and clones the stock archive with the managed pack's display name. If no stock template exists it writes an embedded XML NSKeyedArchiver archive that also carries the display name. Every write is logged as `galleryOptions written folder=… display=… source=collections:<folder>|embedded bytes=… replaced=0|1|2`. PosterBoard is restarted when anything changed.
+- **Schema 11** — strips iOS 26 Liquid Glass CAML nodes from installed `.ca` bundles so they render correctly on iOS 18.
+- **Schema 12** — relocates full-screen opaque Floating-plane backdrop layers into the Background plane in managed Collections descriptors, restoring the lock-screen clock when the Floating backdrop covers it (Checkr1n).
+- **Schema 13** — applies the same Floating-plane relocation to each poster's per-poster configuration copy (`configurations/<UUID>/versions/<n>/contents/…`), which is what PosterBoard actually renders, and restarts CollectionsPoster so the live lock screen updates without a manual respring.
 
 Any migration failure leaves the manifest schema at the last completed stage so the next request retries.
 

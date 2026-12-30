@@ -70,15 +70,26 @@ int TMKillProcessesNamed(NSString *name) {
     }
 
     const char *target = name.UTF8String;
+    size_t targetLen = strlen(target);
+    const size_t commCap = sizeof(procs[0].kp_proc.p_comm);
     int count = (int)(size / sizeof(struct kinfo_proc));
     int killed = 0;
     pid_t self = getpid();
     for (int i = 0; i < count; i++) {
         pid_t pid = procs[i].kp_proc.p_pid;
         if (pid <= 1 || pid == self) continue;
-        if (strncmp(procs[i].kp_proc.p_comm, target, sizeof(procs[i].kp_proc.p_comm)) == 0) {
-            if (kill(pid, SIGKILL) == 0) killed++;
+        const char *comm = procs[i].kp_proc.p_comm;
+        size_t commLen = strnlen(comm, commCap);
+        if (commLen == 0) continue;
+        // p_comm is capped at 16 bytes, so longer process names
+        // (CollectionsPoster) arrive truncated; accept that prefix.
+        BOOL match = NO;
+        if (commLen == targetLen) {
+            match = memcmp(comm, target, targetLen) == 0;
+        } else if (commLen < targetLen && commLen >= commCap - 1) {
+            match = memcmp(comm, target, commLen) == 0;
         }
+        if (match && kill(pid, SIGKILL) == 0) killed++;
     }
     free(procs);
     return killed;
