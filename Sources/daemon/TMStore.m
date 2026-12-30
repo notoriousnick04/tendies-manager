@@ -7,14 +7,14 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.4.7";
+NSString *const TMDaemonVersion = @"1.4.8";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 5;
+static const NSInteger kCurrentManifestSchema = 6;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -355,6 +355,24 @@ static NSDictionary<NSString *, NSString *> *TMModelScreenClassMap(void) {
 }
 
 #pragma mark - Store
+
+static BOOL TMFolderLooksLikeCollectionsDescriptor(NSString *folder) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL hasWallpaper = NO;
+    BOOL hasPhotosModel = NO;
+    NSUInteger scanned = 0;
+    NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:folder];
+    for (NSString *rel in en) {
+        if (++scanned > 20000) break;
+        NSString *name = rel.lastPathComponent;
+        if ([name isEqualToString:kMarkerWallpaper]) hasWallpaper = YES;
+        if ([name isEqualToString:@"DescriptorModel.plist"]) {
+            hasPhotosModel = YES;
+            [en skipDescendants];
+        }
+    }
+    return hasWallpaper && !hasPhotosModel;
+}
 
 @implementation TMStore
 
@@ -747,15 +765,25 @@ static NSDictionary<NSString *, NSString *> *TMModelScreenClassMap(void) {
     if ([root isKindOfClass:NSString.class] && [lowerPath hasPrefix:root.lowercaseString]) {
         lowerPath = [lowerPath substringFromIndex:root.length];
     }
-    if ([lowerPath rangeOfString:@"mercury"].location != NSNotFound) return kExtMercury;
-    if ([lowerPath rangeOfString:@"video"].location != NSNotFound ||
-        [lowerPath rangeOfString:@"photo"].location != NSNotFound) return kExtPhotos;
-    if ([lowerPath rangeOfString:@"collection"].location != NSNotFound ||
-        [lowerPath rangeOfString:@"wallpaperkit"].location != NSNotFound) return kExtCollections;
-    if ([lowerPath rangeOfString:@"kaleidoscope"].location != NSNotFound) {
+    // Only the top-level container folder names the provider, matching Nugget:
+    // video-descriptor is a Photos live wallpaper; descriptor/VideoCAML is a
+    // Collections looping wallpaper whose inner folder happens to say Video.
+    NSString *top = @"";
+    for (NSString *component in [lowerPath pathComponents]) {
+        if (component.length && ![component isEqualToString:@"/"]) {
+            top = component;
+            break;
+        }
+    }
+    if ([top rangeOfString:@"mercury"].location != NSNotFound) return kExtMercury;
+    if ([top rangeOfString:@"video-descriptor"].location != NSNotFound ||
+        [top rangeOfString:@"photos"].location != NSNotFound) return kExtPhotos;
+    if ([top rangeOfString:@"collection"].location != NSNotFound ||
+        [top rangeOfString:@"wallpaperkit"].location != NSNotFound) return kExtCollections;
+    if ([top rangeOfString:@"kaleidoscope"].location != NSNotFound) {
         return @"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster";
     }
-    if ([lowerPath rangeOfString:@"unity"].location != NSNotFound) {
+    if ([top rangeOfString:@"unity"].location != NSNotFound) {
         return @"com.apple.Posters.UnityPosterApp.UnityPosterExtension";
     }
     return kExtCollections;
@@ -921,8 +949,10 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
 /// Schema v1-v3 installs are re-keyed once (Pocket Poster rewrite) and marked
 /// schema 4. Then every install is adapted to the device's logical screen
-/// class (`414w-896h@2x~iphone` etc.) and marked schema 5. Any failure leaves
-/// the schema at the last completed stage so the next request retries.
+/// class (`414w-896h@2x~iphone` etc.) and marked schema 5. Schema 6 moves
+/// Collections-shaped descriptors that landed in Photos into Collections.
+/// Any failure leaves the schema at the last completed stage so the next
+/// request retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -1029,6 +1059,78 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         return;
     }
 
+    NSUInteger retargeted = 0;
+    BOOL retargetFailed = NO;
+    if (schema < 6) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *photosDesc = [[extRoot stringByAppendingPathComponent:kExtPhotos] stringByAppendingPathComponent:@"descriptors"];
+        NSString *collectionsDesc = [[extRoot stringByAppendingPathComponent:kExtCollections] stringByAppendingPathComponent:@"descriptors"];
+        for (NSUInteger i = 0; i < manifest.count; i++) {
+            if (![manifest[i] isKindOfClass:NSDictionary.class]) continue;
+            NSMutableDictionary *record = [manifest[i] mutableCopy];
+            NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+            NSMutableArray *newEntries = [NSMutableArray arrayWithCapacity:entries.count];
+            BOOL changed = NO;
+            for (id entryObj in entries) {
+                if (![entryObj isKindOfClass:NSDictionary.class]) {
+                    [newEntries addObject:entryObj];
+                    continue;
+                }
+                NSMutableDictionary *entry = [entryObj mutableCopy];
+                NSString *ext = entry[@"extension"];
+                NSString *folder = entry[@"folder"];
+                if ([ext isEqualToString:kExtPhotos] && TMIsSafeComponent(folder)) {
+                    NSString *src = [photosDesc stringByAppendingPathComponent:folder];
+                    NSString *dst = [collectionsDesc stringByAppendingPathComponent:folder];
+                    if (TMPathInside(src, photosDesc) && TMIsDirectory(src) && TMFolderLooksLikeCollectionsDescriptor(src)) {
+                        NSError *moveErr = nil;
+                        BOOL moved = NO;
+                        if (TMPathInside(dst, collectionsDesc)) {
+                            if ([fm fileExistsAtPath:dst]) {
+                                [fm removeItemAtPath:src error:nil];
+                                moved = YES;
+                            } else {
+                                uid_t uid; gid_t gid;
+                                TMGetOwner(src, &uid, &gid);
+                                if ([fm createDirectoryAtPath:collectionsDesc withIntermediateDirectories:YES attributes:nil error:nil]) {
+                                    chown(collectionsDesc.fileSystemRepresentation, uid, gid);
+                                    chmod(collectionsDesc.fileSystemRepresentation, 0755);
+                                    if ([fm moveItemAtPath:src toPath:dst error:&moveErr]) {
+                                        moved = YES;
+                                    } else {
+                                        NSLog(@"[tendiesd] retarget move failed folder=%@: %@", folder, moveErr.localizedDescription ?: @"unknown");
+                                    }
+                                }
+                            }
+                        }
+                        if (moved) {
+                            entry[@"extension"] = kExtCollections;
+                            changed = YES;
+                            retargeted++;
+                            NSLog(@"[tendiesd] retargeted descriptor folder=%@ from=Photos to=Collections", folder);
+                        } else {
+                            retargetFailed = YES;
+                        }
+                    }
+                }
+                [newEntries addObject:entry];
+            }
+            if (changed) {
+                record[@"entries"] = newEntries;
+                NSString *firstExt = [newEntries.firstObject isKindOfClass:NSDictionary.class] ? newEntries.firstObject[@"extension"] : nil;
+                if ([firstExt isKindOfClass:NSString.class]) record[@"target"] = firstExt;
+                manifest[i] = record;
+                posterBoardDirty = YES;
+            }
+        }
+        if (retargetFailed) {
+            NSLog(@"[tendiesd] Photos-to-Collections retarget incomplete; keeping manifest schema at %ld for retry",
+                  (long)[self manifestSchemaVersion]);
+            if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+            return;
+        }
+    }
+
     NSMutableArray *updatedManifest = [NSMutableArray arrayWithCapacity:manifest.count];
     for (id obj in manifest) {
         if (![obj isKindOfClass:NSDictionary.class]) {
@@ -1045,9 +1147,9 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
         return;
     }
-    NSLog(@"[tendiesd] screen-class migration complete schema=%ld target=%@ model=%@ adapted=%lu",
-          (long)kCurrentManifestSchema, screenClass, deviceModel ?: @"?", (unsigned long)adapted);
-    if (posterBoardDirty || adapted > 0) {
+    NSLog(@"[tendiesd] migration complete schema=%ld target=%@ model=%@ adapted=%lu retargeted=%lu",
+          (long)kCurrentManifestSchema, screenClass, deviceModel ?: @"?", (unsigned long)adapted, (unsigned long)retargeted);
+    if (posterBoardDirty || adapted > 0 || retargeted > 0) {
         [self reloadPosterBoardForContainer:container];
     }
 }
@@ -2083,11 +2185,23 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
 #pragma mark - Respring
 
 - (NSDictionary *)opRespring {
-    int killed = TMKillProcessesNamed(@"SpringBoard");
-    if (killed == 0) {
-        return @{ @"ok": @NO, @"error": @"SpringBoard process was not found." };
+    NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+    NSString *method = nil;
+    NSLog(@"[tendiesd] respring requested");
+    int result = TMRespringSpringBoard(&method);
+    long long elapsedMs = (long long)(([NSDate timeIntervalSinceReferenceDate] - start) * 1000.0);
+    if (result == 0) {
+        NSLog(@"[tendiesd] respring failed method=%@ elapsedMs=%lld", method ?: @"none", elapsedMs);
+        return @{ @"ok": @NO,
+                  @"error": @"Could not restart SpringBoard.",
+                  @"method": method ?: @"none",
+                  @"elapsedMs": @(elapsedMs) };
     }
-    return @{ @"ok": @YES, @"killed": @(killed) };
+    NSLog(@"[tendiesd] respring sent method=%@ count=%d elapsedMs=%lld", method ?: @"?", result, elapsedMs);
+    return @{ @"ok": @YES,
+              @"killed": @(result),
+              @"method": method ?: @"?",
+              @"elapsedMs": @(elapsedMs) };
 }
 
 #pragma mark - Dispatch

@@ -4,6 +4,11 @@
 #import <signal.h>
 #import <unistd.h>
 #import <errno.h>
+#import <fcntl.h>
+#import <spawn.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/wait.h>
 
 NSErrorDomain const TMErrorDomain = @"TendiesManagerDaemonErrorDomain";
 
@@ -76,6 +81,79 @@ int TMKillProcessesNamed(NSString *name) {
         }
     }
     free(procs);
+    return killed;
+}
+
+extern char **environ;
+
+static BOOL TMSpawnAndWait(NSString *path, NSArray<NSString *> *args, NSTimeInterval timeout) {
+    if (access(path.fileSystemRepresentation, X_OK) != 0) return NO;
+    NSUInteger count = args.count;
+    char **argv = calloc(count + 2, sizeof(char *));
+    if (!argv) return NO;
+    argv[0] = strdup(path.UTF8String);
+    if (!argv[0]) { free(argv); return NO; }
+    for (NSUInteger i = 0; i < count; i++) {
+        argv[i + 1] = strdup(args[i].UTF8String);
+        if (!argv[i + 1]) {
+            for (NSUInteger j = 0; j <= i; j++) free(argv[j]);
+            free(argv);
+            return NO;
+        }
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, path.fileSystemRepresentation, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    for (NSUInteger i = 0; i <= count; i++) free(argv[i]);
+    free(argv);
+    if (rc != 0) return NO;
+
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+    int status = 0;
+    for (;;) {
+        pid_t waited = waitpid(pid, &status, WNOHANG);
+        if (waited == pid) {
+            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+        if (waited < 0) {
+            if (errno == EINTR) continue;
+            return NO;
+        }
+        if ([deadline timeIntervalSinceNow] <= 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+            return NO;
+        }
+        usleep(15000);
+    }
+}
+
+int TMRespringSpringBoard(NSString **methodOut) {
+    NSArray<NSString *> *launchctlPaths = @[
+        @"/var/jb/bin/launchctl",
+        @"/var/jb/usr/bin/launchctl",
+        @"/bin/launchctl",
+        @"/usr/bin/launchctl"
+    ];
+    NSArray<NSArray<NSString *> *> *commands = @[
+        @[ @"kickstart", @"-k", @"system/com.apple.SpringBoard" ],
+        @[ @"kickstart", @"-k", @"user/501/com.apple.SpringBoard" ]
+    ];
+    for (NSString *path in launchctlPaths) {
+        for (NSArray<NSString *> *arguments in commands) {
+            if (TMSpawnAndWait(path, arguments, 1.5)) {
+                if (methodOut) *methodOut = @"launchctl";
+                return 1;
+            }
+        }
+    }
+    int killed = TMKillProcessesNamed(@"SpringBoard");
+    if (methodOut) *methodOut = @"signal";
     return killed;
 }
 
