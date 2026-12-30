@@ -6,15 +6,16 @@
 #import <sys/utsname.h>
 #import <unistd.h>
 #import <time.h>
+#import <math.h>
 
-NSString *const TMDaemonVersion = @"1.4.9";
+NSString *const TMDaemonVersion = @"1.4.10";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 7;
+static const NSInteger kCurrentManifestSchema = 8;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -466,11 +467,12 @@ static NSDictionary *TMFullCAIndexPlist(double width, double height, BOOL hasAss
         @"interactiveMouseEventsEnabled": @YES,
         @"interactiveShowsCursor": @YES,
         @"interactiveTouchEventsEnabled": @NO,
-        @"loopEnd": @0.0,
+        @"loopEnd": @(INFINITY),
         @"loopStart": @0.0,
-        @"loopingEnabled": @NO,
+        @"loopingEnabled": @YES,
         @"multitouchDisablesMouse": @NO,
         @"multitouchEnabled": @NO,
+        @"plugins": @[],
         @"presentationMouseEventsEnabled": @YES,
         @"presentationShowsCursor": @YES,
         @"presentationTouchEventsEnabled": @NO,
@@ -485,6 +487,112 @@ static NSDictionary *TMFullCAIndexPlist(double width, double height, BOOL hasAss
     } mutableCopy];
     if (hasAssetManifest) dict[@"assetManifest"] = @"assetManifest.caml";
     return dict;
+}
+
+static NSDictionary *TMDefaultProminentColor(void) {
+    return @{ @"dark": @"#000000", @"default": @"#FFFFFF" };
+}
+
+static NSString *const TMStandardStatesXML =
+    @"    <states>\n"
+    @"      <LKState name=\"Locked\">\n"
+    @"        <elements/>\n"
+    @"      </LKState>\n"
+    @"      <LKState name=\"Unlock\">\n"
+    @"        <elements/>\n"
+    @"      </LKState>\n"
+    @"      <LKState name=\"Sleep\">\n"
+    @"        <elements/>\n"
+    @"      </LKState>\n"
+    @"    </states>\n";
+
+static NSString *const TMStandardTransitionsXML =
+    @"    <stateTransitions>\n"
+    @"      <LKStateTransition fromState=\"*\" toState=\"Unlock\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"      <LKStateTransition fromState=\"Unlock\" toState=\"*\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"      <LKStateTransition fromState=\"*\" toState=\"Locked\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"      <LKStateTransition fromState=\"Locked\" toState=\"*\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"      <LKStateTransition fromState=\"*\" toState=\"Sleep\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"      <LKStateTransition fromState=\"Sleep\" toState=\"*\">\n"
+    @"        <elements/>\n"
+    @"      </LKStateTransition>\n"
+    @"    </stateTransitions>\n";
+
+// PosterBoard on iOS 18 expects every LayeredAnimation plane to ship the
+// standard Locked/Unlock/Sleep state blocks even when the animation has no
+// state-dependent property changes.
+static BOOL TMEnsureStandardStatesInMainCAMLPreservingOwnership(NSString *mainPath, BOOL *changed) {
+    NSData *data = [NSData dataWithContentsOfFile:mainPath];
+    if (!data) return YES;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (text.length == 0) return YES;
+
+    BOOL missingStates = [text rangeOfString:@"<states"].location == NSNotFound;
+    BOOL missingTransitions = [text rangeOfString:@"<stateTransitions"].location == NSNotFound;
+    if (!missingStates && !missingTransitions) return YES;
+
+    NSRange closeRange = [text rangeOfString:@"</CALayer>" options:NSBackwardsSearch];
+    if (closeRange.location == NSNotFound) return YES;
+    NSMutableString *insertion = [NSMutableString string];
+    if (missingStates) [insertion appendString:TMStandardStatesXML];
+    if (missingTransitions) [insertion appendString:TMStandardTransitionsXML];
+    NSMutableString *updated = [text mutableCopy];
+    [updated insertString:insertion atIndex:closeRange.location];
+    if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
+    if (changed) *changed = YES;
+    return YES;
+}
+
+static BOOL TMWriteDataWithOwner(NSData *data, NSString *path, uid_t uid, gid_t gid, mode_t mode) {
+    if (!data || !path.length) return NO;
+    if (![data writeToFile:path options:NSDataWritingAtomic error:nil]) return NO;
+    chown(path.fileSystemRepresentation, uid, gid);
+    chmod(path.fileSystemRepresentation, mode);
+    return YES;
+}
+
+static BOOL TMVariantHasValidFloatingPlane(NSString *bundlePath, NSDictionary *variant) {
+    for (NSString *key in @[ @"floatingAnimationFileNameKey", @"floatingAnimationFileName" ]) {
+        id value = variant[key];
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSString *name = value;
+        if (!TMIsSafeComponent(name)) continue;
+        NSString *dir = [bundlePath stringByAppendingPathComponent:name];
+        if (TMIsDirectory(dir) &&
+            [[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"main.caml"]] &&
+            [[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"index.xml"]]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *TMBackgroundCANameForVariant(NSString *bundlePath, NSDictionary *variant) {
+    id bg = variant[@"backgroundAnimationFileName"];
+    if ([bg isKindOfClass:NSString.class] && TMIsSafeComponent(bg) &&
+        TMIsDirectory([bundlePath stringByAppendingPathComponent:bg])) {
+        return bg;
+    }
+    NSArray<NSString *> *children = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:bundlePath error:nil] ?: @[];
+    for (NSString *child in [children sortedArrayUsingSelector:@selector(compare:)]) {
+        if (![child hasSuffix:@".ca"] || !TMIsDirectory([bundlePath stringByAppendingPathComponent:child])) continue;
+        NSString *lower = child.lowercaseString;
+        if ([lower rangeOfString:@"floating"].location != NSNotFound ||
+            [lower rangeOfString:@"foreground"].location != NSNotFound) continue;
+        return child;
+    }
+    return nil;
 }
 
 static NSArray<NSString *> *TMNumericSubdirectories(NSString *dir) {
@@ -1045,8 +1153,102 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
 #pragma mark - Collections descriptor normalization
 
+/// Creates the empty Floating plane every working iOS 18 LayeredAnimation
+/// descriptor carries beside its Background plane. Marble/ParameterizedCA
+/// templates only ship one plane; converting them without a Floating plane
+/// leaves PosterBoard unable to resolve the wallpaper.
+- (BOOL)synthesizeFloatingPlaneInBundle:(NSString *)bundlePath
+                      backgroundCAName:(NSString *)backgroundCAName
+                          logicalClass:(NSString *)logicalClass
+                               assetId:(NSString *)assetId
+                          floatingName:(NSString **)floatingNameOut
+                               changed:(BOOL *)changed
+                                 error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *floatingName = nil;
+    if (TMIsSafeComponent(assetId) && TMIsSafeComponent(logicalClass)) {
+        floatingName = [NSString stringWithFormat:@"%@.Chip_Floating-%@.ca", assetId, logicalClass];
+    }
+    if (!TMIsSafeComponent(floatingName) && TMIsSafeComponent(backgroundCAName)) {
+        NSString *derived = [backgroundCAName stringByReplacingOccurrencesOfString:@"_Background-"
+                                                                        withString:@"_Floating-"];
+        if (![derived isEqualToString:backgroundCAName] && TMIsSafeComponent(derived)) floatingName = derived;
+    }
+    if (!TMIsSafeComponent(floatingName)) {
+        if (error) *error = TMError(7100, @"Could not derive a Floating plane name for %@", bundlePath.lastPathComponent);
+        return NO;
+    }
+
+    NSString *floatingDir = [bundlePath stringByAppendingPathComponent:floatingName];
+    NSError *dirErr = nil;
+    if (![fm createDirectoryAtPath:floatingDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+        if (error) *error = dirErr ?: TMError(7101, @"Could not create %@", floatingName);
+        return NO;
+    }
+    uid_t uid; gid_t gid;
+    TMGetOwner(bundlePath, &uid, &gid);
+    chown(floatingDir.fileSystemRepresentation, uid, gid);
+    chmod(floatingDir.fileSystemRepresentation, 0755);
+
+    double width = 0, height = 0;
+    NSString *backgroundMain = backgroundCAName.length ? [bundlePath stringByAppendingPathComponent:backgroundCAName] : nil;
+    if (!backgroundMain || !TMReadCARootBounds(backgroundMain, &width, &height)) {
+        if (!TMParseLogicalScreenClass(logicalClass, &width, &height)) {
+            width = 414.0;
+            height = 896.0;
+        }
+    }
+
+    NSString *mainCAML = [NSString stringWithFormat:
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        @"<caml xmlns=\"http://www.apple.com/CoreAnimation/1.0\">\n"
+        @"  <CALayer allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" bounds=\"0 0 %.3f %.3f\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" hidden=\"0\" name=\"_FLOATING\" position=\"%.3f %.3f\">\n"
+        @"    <sublayers>\n"
+        @"      <CALayer allowsEdgeAntialiasing=\"1\" allowsGroupOpacity=\"1\" anchorPoint=\"0 0\" bounds=\"0 0 0 0\" contentsFormat=\"RGBA8\" cornerCurve=\"circular\" name=\"_CENTER_FLOATING\" position=\"%.3f %.3f\"/>\n"
+        @"    </sublayers>\n"
+        @"%@"
+        @"%@"
+        @"  </CALayer>\n"
+        @"</caml>\n",
+        width, height, width / 2.0, height / 2.0, width / 2.0, height / 2.0,
+        TMStandardStatesXML, TMStandardTransitionsXML];
+    if (!TMWriteDataWithOwner([mainCAML dataUsingEncoding:NSUTF8StringEncoding],
+                              [floatingDir stringByAppendingPathComponent:@"main.caml"], uid, gid, 0644)) {
+        if (error) *error = TMError(7102, @"Could not write %@/main.caml", floatingName);
+        return NO;
+    }
+
+    NSData *indexData = [NSPropertyListSerialization dataWithPropertyList:TMFullCAIndexPlist(width, height, YES)
+                                                                   format:NSPropertyListXMLFormat_v1_0
+                                                                  options:0
+                                                                    error:nil];
+    if (!TMWriteDataWithOwner(indexData, [floatingDir stringByAppendingPathComponent:@"index.xml"], uid, gid, 0644)) {
+        if (error) *error = TMError(7103, @"Could not write %@/index.xml", floatingName);
+        return NO;
+    }
+
+    NSString *assetManifest =
+        @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        @"<caml xmlns=\"http://www.apple.com/CoreAnimation/1.0\">\n"
+        @"  <MicaAssetManifest>\n"
+        @"    <modules type=\"NSArray\"/>\n"
+        @"  </MicaAssetManifest>\n"
+        @"</caml>\n";
+    if (!TMWriteDataWithOwner([assetManifest dataUsingEncoding:NSUTF8StringEncoding],
+                              [floatingDir stringByAppendingPathComponent:@"assetManifest.caml"], uid, gid, 0644)) {
+        if (error) *error = TMError(7104, @"Could not write %@/assetManifest.caml", floatingName);
+        return NO;
+    }
+
+    if (floatingNameOut) *floatingNameOut = floatingName;
+    if (changed) *changed = YES;
+    NSLog(@"[tendiesd] synthesized Floating plane bundle=%@ plane=%@", bundlePath.lastPathComponent, floatingName);
+    return YES;
+}
+
 - (BOOL)ensureFullCAIndexInDirectory:(NSString *)caDir
                   logicalScreenClass:(NSString *)logicalClass
+                         forceRewrite:(BOOL)forceRewrite
                              changed:(BOOL *)changed
                                error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1056,7 +1258,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
     NSString *indexPath = [caDir stringByAppendingPathComponent:@"index.xml"];
     id existing = TMReadPlist(indexPath);
-    if ([existing isKindOfClass:NSDictionary.class]) {
+    if (!forceRewrite && [existing isKindOfClass:NSDictionary.class]) {
         NSDictionary *dict = existing;
         id w = dict[@"documentWidth"];
         id h = dict[@"documentHeight"];
@@ -1173,6 +1375,8 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             BOOL stockFlat = TMIsStockLiveOrStillWallpaper(wp);
             BOOL modern = !stockFlat && TMIsModernWallpaperShape(wp);
             BOOL wpChanged = NO;
+            BOOL convertedModern = NO;
+            BOOL repairedFloating = NO;
             NSString *currentBundlePath = bundlePath;
             NSString *newBundleName = nil;
 
@@ -1249,17 +1453,34 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                     if (newCAName.length) newVariant[@"backgroundAnimationFileName"] = newCAName;
                     if (newVariant[@"identifier"] == nil) newVariant[@"identifier"] = @(descID.longLongValue);
                     if (singleVariant && displayName.length) newVariant[@"name"] = displayName;
+
+                    NSString *floatingName = nil;
+                    BOOL synthChanged = NO;
+                    if (newCAName.length) {
+                        if (![self synthesizeFloatingPlaneInBundle:currentBundlePath
+                                                 backgroundCAName:newCAName
+                                                     logicalClass:logicalClass
+                                                          assetId:assetId
+                                                     floatingName:&floatingName
+                                                          changed:&synthChanged
+                                                            error:error]) {
+                            return NO;
+                        }
+                    }
+                    if (floatingName.length) newVariant[@"floatingAnimationFileNameKey"] = floatingName;
                     lock[variantKey] = newVariant;
                     assets[@"lockAndHome"] = lock;
                     wp[@"assets"] = assets;
                     wp[@"version"] = @1;
                     wp[@"contentVersion"] = @2.01;
                     wp[@"family"] = @"Chip";
-                    if (wp[@"appearanceAware"] == nil) wp[@"appearanceAware"] = @YES;
+                    wp[@"appearanceAware"] = @YES;
+                    if (wp[@"preferredProminentColor"] == nil) wp[@"preferredProminentColor"] = TMDefaultProminentColor();
                     [wp removeObjectForKey:@"wantsDeviceMotion"];
                     [wp removeObjectForKey:@"assetFileName"];
                     if (displayName.length) wp[@"name"] = displayName;
                     wpChanged = YES;
+                    convertedModern = YES;
                 }
             } else if (!stockFlat) {
                 if (displayName.length && ![wp[@"name"] isEqual:displayName]) {
@@ -1294,6 +1515,63 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                     wp[@"contentVersion"] = @2.01;
                     wpChanged = YES;
                 }
+                NSDictionary *wpAssets = [wp[@"assets"] isKindOfClass:NSDictionary.class] ? wp[@"assets"] : nil;
+                if (wpAssets) {
+                    NSString *logicalClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] &&
+                                             TMIsValidScreenClass(wp[@"logicalScreenClass"])
+                        ? wp[@"logicalScreenClass"] : (TMIsValidScreenClass(fallbackScreenClass) ? fallbackScreenClass : nil);
+                    NSMutableDictionary *assets = [wpAssets mutableCopy];
+                    BOOL assetsChanged = NO;
+                    for (id groupKey in wpAssets) {
+                        id groupObj = wpAssets[groupKey];
+                        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+                        NSDictionary *group = groupObj;
+                        NSMutableDictionary *newGroup = [group mutableCopy];
+                        BOOL groupChanged = NO;
+                        for (id variantKey in group) {
+                            id variantObj = group[variantKey];
+                            if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+                            NSDictionary *variant = variantObj;
+                            if (![variant[@"type"] isEqual:@"LayeredAnimation"]) continue;
+                            if (TMVariantHasValidFloatingPlane(currentBundlePath, variant)) continue;
+                            NSString *bgCAName = TMBackgroundCANameForVariant(currentBundlePath, variant);
+                            if (!bgCAName.length) continue;
+                            NSString *assetId = TMNumericToken(variant[@"identifier"]) ?:
+                                                TMNumericToken(wp[@"identifier"]) ?: descID;
+                            NSString *floatingName = nil;
+                            BOOL synthChanged = NO;
+                            if (![self synthesizeFloatingPlaneInBundle:currentBundlePath
+                                                     backgroundCAName:bgCAName
+                                                         logicalClass:logicalClass
+                                                              assetId:assetId
+                                                         floatingName:&floatingName
+                                                              changed:&synthChanged
+                                                                error:error]) {
+                                return NO;
+                            }
+                            if (floatingName.length) {
+                                NSMutableDictionary *newVariant = [variant mutableCopy];
+                                newVariant[@"floatingAnimationFileNameKey"] = floatingName;
+                                newGroup[variantKey] = newVariant;
+                                groupChanged = YES;
+                                repairedFloating = YES;
+                            }
+                        }
+                        if (groupChanged) {
+                            assets[groupKey] = newGroup;
+                            assetsChanged = YES;
+                        }
+                    }
+                    if (assetsChanged) {
+                        wp[@"assets"] = assets;
+                        wpChanged = YES;
+                    }
+                }
+                if (repairedFloating) {
+                    wp[@"appearanceAware"] = @YES;
+                    if (wp[@"preferredProminentColor"] == nil) wp[@"preferredProminentColor"] = TMDefaultProminentColor();
+                    wpChanged = YES;
+                }
             } else {
                 if (displayName.length && ![wp[@"name"] isEqual:displayName]) {
                     wp[@"name"] = displayName;
@@ -1324,6 +1602,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             }
 
             if (!stockFlat) {
+                BOOL canonicalRepair = convertedModern || repairedFloating;
                 NSString *logicalClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] &&
                                          TMIsValidScreenClass(wp[@"logicalScreenClass"])
                     ? wp[@"logicalScreenClass"] : (TMIsValidScreenClass(fallbackScreenClass) ? fallbackScreenClass : nil);
@@ -1334,11 +1613,20 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                     BOOL caChanged = NO;
                     NSError *caErr = nil;
                     if (![self ensureFullCAIndexInDirectory:caDir logicalScreenClass:logicalClass
+                                               forceRewrite:canonicalRepair
                                                     changed:&caChanged error:&caErr]) {
                         if (error) *error = caErr ?: TMError(7007, @"Could not repair %@ index.xml", child);
                         return NO;
                     }
                     if (caChanged) didChange = YES;
+                    if (canonicalRepair) {
+                        BOOL stateChanged = NO;
+                        if (!TMEnsureStandardStatesInMainCAMLPreservingOwnership([caDir stringByAppendingPathComponent:@"main.caml"], &stateChanged)) {
+                            if (error) *error = TMError(7009, @"Could not repair %@/main.caml states", child);
+                            return NO;
+                        }
+                        if (stateChanged) didChange = YES;
+                    }
                 }
             }
         }
@@ -1434,8 +1722,11 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 /// Schema 7 normalizes every managed Collections descriptor (string userInfo
 /// id, versions/1, classic LayeredAnimation content version, full CA index,
 /// no template suggestion metadata/snapshots/supplements, Marble/Lavender
-/// template conversion). Any failure leaves the schema at the last completed
-/// stage so the next request retries.
+/// template conversion). Schema 8 repairs converted Marble/Lavender and
+/// single-plane LayeredAnimation descriptors by synthesizing the Floating
+/// plane, adding standard CA state blocks, and correcting appearance/index
+/// metadata. Any failure leaves the schema at the last completed stage so the
+/// next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -1627,7 +1918,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     }
     NSUInteger normalized = 0;
     BOOL normalizeFailed = NO;
-    if (schema < 7) {
+    if (schema < 8) {
         for (NSUInteger i = 0; i < updatedManifest.count; i++) {
             id obj = updatedManifest[i];
             if (![obj isKindOfClass:NSDictionary.class]) continue;
@@ -1669,10 +1960,10 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             }
         }
         if (normalizeFailed) {
-            if (![self saveManifest:updatedManifest version:6]) {
-                NSLog(@"[tendiesd] could not save intermediate schema 6 manifest");
+            if (![self saveManifest:updatedManifest version:7]) {
+                NSLog(@"[tendiesd] could not save intermediate schema 7 manifest");
             }
-            NSLog(@"[tendiesd] Collections normalization incomplete; keeping manifest schema at 6 for retry (normalized=%lu)",
+            NSLog(@"[tendiesd] Collections normalization incomplete; keeping manifest schema at 7 for retry (normalized=%lu)",
                   (unsigned long)normalized);
             if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
             return;
