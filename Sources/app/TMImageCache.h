@@ -7,8 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 /// Loads small static poster frames for the community grid. Animated playback
-/// is handled by WKWebView on the detail screen, where the original GIF runs at
-/// full frame rate without decoding every frame into memory.
+/// is handled on the detail screen by a streaming CGImageSource frame player
+/// that decodes frames lazily at the source GIF's native timing.
 @interface TMImageCache : NSObject
 
 + (instancetype)sharedCache;
