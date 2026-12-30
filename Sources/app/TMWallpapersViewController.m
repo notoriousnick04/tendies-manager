@@ -11,6 +11,7 @@
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) BOOL refreshing;
+@property (nonatomic, assign) BOOL didInitialLoad;
 @property (nonatomic, copy, nullable) NSString *daemonError;
 
 @property (nonatomic, strong) UIBarButtonItem *addButton;
@@ -76,7 +77,8 @@
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    if (!self.busy) {
+    if (!self.didInitialLoad) {
+        self.didInitialLoad = YES;
         [self reloadList];
     }
 }
