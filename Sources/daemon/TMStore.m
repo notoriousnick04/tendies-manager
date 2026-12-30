@@ -8,15 +8,17 @@
 #import <time.h>
 #import <math.h>
 #import <sqlite3.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.18";
+NSString *const TMDaemonVersion = @"1.4.19";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 13;
+static const NSInteger kCurrentManifestSchema = 14;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -763,12 +765,168 @@ static NSArray<NSString *> *TMNumericComponents(NSString *value) {
     return parts;
 }
 
+/// Samples an image's alpha channel at a bounded resolution. Returns YES only
+/// when at least 99.5% of the sampled pixels are effectively opaque.
+static BOOL TMImageIsFullyOpaque(NSString *path) {
+    if (!path.length) return NO;
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+    if (st.st_size <= 0 || (unsigned long long)st.st_size > 64ULL * 1024ULL * 1024ULL) return NO;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (!src) return NO;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return NO;
+    size_t ow = CGImageGetWidth(img), oh = CGImageGetHeight(img);
+    if (ow == 0 || oh == 0) { CGImageRelease(img); return NO; }
+    const size_t maxSide = 160;
+    double scale = MIN(1.0, (double)maxSide / (double)MAX(ow, oh));
+    size_t w = MAX((size_t)1, (size_t)llround((double)ow * scale));
+    size_t h = MAX((size_t)1, (size_t)llround((double)oh * scale));
+    uint8_t *pixels = calloc(w * h, 4);
+    if (!pixels) { CGImageRelease(img); return NO; }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(pixels); CGImageRelease(img); return NO; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    NSUInteger total = w * h, transparent = 0;
+    for (NSUInteger i = 0; i < total; i++) {
+        if (pixels[i * 4 + 3] < 250) transparent++;
+    }
+    free(pixels);
+    return total > 0 && transparent * 200 <= total;
+}
+
+static BOOL TMResolveCAAssetSource(NSString *src, NSString *caDir, NSString **outPath) {
+    if (!src.length || [src hasPrefix:@"/"] || [src containsString:@".."] || [src containsString:@"\\"]) return NO;
+    NSString *path = [caDir stringByAppendingPathComponent:src];
+    if (!TMPathInside(path, caDir)) return NO;
+    struct stat st;
+    if (lstat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+    if (outPath) *outPath = path;
+    return YES;
+}
+
+static BOOL TMCopyAssetPreservingOwnership(NSString *src, NSString *dst, NSString *destCADir) {
+    struct stat st;
+    if (stat(src.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+    if (st.st_size <= 0 || (unsigned long long)st.st_size > 64ULL * 1024ULL * 1024ULL) return NO;
+    NSData *data = [NSData dataWithContentsOfFile:src options:NSDataReadingMappedIfSafe error:nil];
+    if (!data || data.length > 64ULL * 1024ULL * 1024ULL) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *parent = dst.stringByDeletingLastPathComponent;
+    BOOL parentExisted = TMIsDirectory(parent);
+    if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    if (!parentExisted) {
+        struct stat caSt;
+        if (stat(destCADir.fileSystemRepresentation, &caSt) == 0) {
+            chown(parent.fileSystemRepresentation, caSt.st_uid, caSt.st_gid);
+            chmod(parent.fileSystemRepresentation, caSt.st_mode & 07777);
+        }
+    }
+    if (![data writeToFile:dst options:NSDataWritingAtomic error:nil]) return NO;
+    chown(dst.fileSystemRepresentation, st.st_uid, st.st_gid);
+    chmod(dst.fileSystemRepresentation, st.st_mode & 07777);
+    return YES;
+}
+
+static NSString *TMCGImageSourceInNode(NSString *node) {
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"<CGImage\\b[^>]*\\bsrc=\"([^\"]+)\""
+                                                                         options:0 error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:node options:0 range:NSMakeRange(0, node.length)];
+    if (!m || m.numberOfRanges < 2) return nil;
+    return [node substringWithRange:[m rangeAtIndex:1]];
+}
+
+static BOOL TMLayerVisibleInLockStates(NSString *camlText, NSString *ident) {
+    NSString *needle = [NSString stringWithFormat:@"targetId=\"%@\"", ident];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"<LKStateSetValue\\b[^>]*>.*?</LKStateSetValue>"
+                                                                         options:NSRegularExpressionDotMatchesLineSeparators error:nil];
+    NSRegularExpression *vre = [NSRegularExpression regularExpressionWithPattern:@"<value\\b[^>]*\\bvalue=\"([^\"]+)\""
+                                                                          options:0 error:nil];
+    for (NSString *stateName in @[ @"Locked", @"Sleep" ]) {
+        NSString *open = [NSString stringWithFormat:@"<LKState name=\"%@\">", stateName];
+        NSRange o = [camlText rangeOfString:open];
+        if (o.location == NSNotFound) continue;
+        NSRange c = [camlText rangeOfString:@"</LKState>" options:0
+                                      range:NSMakeRange(NSMaxRange(o), camlText.length - NSMaxRange(o))];
+        if (c.location == NSNotFound) continue;
+        NSRange sectionRange = NSMakeRange(o.location, NSMaxRange(c) - o.location);
+        for (NSTextCheckingResult *m in [re matchesInString:camlText options:0 range:sectionRange]) {
+            NSString *block = [camlText substringWithRange:m.range];
+            if ([block rangeOfString:needle].location == NSNotFound) continue;
+            if ([block rangeOfString:@"keyPath=\"opacity\""].location == NSNotFound) continue;
+            NSTextCheckingResult *vm = [vre firstMatchInString:block options:0 range:NSMakeRange(0, block.length)];
+            if (vm && vm.numberOfRanges >= 2) {
+                double value = [[block substringWithRange:[vm rangeAtIndex:1]] doubleValue];
+                if (value < 0.5) return NO;
+            }
+        }
+    }
+    return YES;
+}
+
+static NSString *TMSectionOpenTagBefore(NSString *text, NSUInteger loc) {
+    NSRange stateOpen = [text rangeOfString:@"<LKState " options:NSBackwardsSearch range:NSMakeRange(0, loc)];
+    NSRange transOpen = [text rangeOfString:@"<LKStateTransition " options:NSBackwardsSearch range:NSMakeRange(0, loc)];
+    NSRange best = NSMakeRange(NSNotFound, 0);
+    if (stateOpen.location != NSNotFound) best = stateOpen;
+    if (transOpen.location != NSNotFound && (best.location == NSNotFound || transOpen.location > best.location)) best = transOpen;
+    if (best.location == NSNotFound) return nil;
+    NSRange gt = [text rangeOfString:@">" options:0 range:NSMakeRange(best.location, text.length - best.location)];
+    if (gt.location == NSNotFound) return nil;
+    return [text substringWithRange:NSMakeRange(best.location, gt.location - best.location + 1)];
+}
+
+static BOOL TMInsertElementBlockIntoSection(NSMutableString *xml, NSString *sectionOpenTag, NSString *block) {
+    if (!xml || !sectionOpenTag.length || !block.length) return NO;
+    NSString *closeTag = [sectionOpenTag hasPrefix:@"<LKState "] ? @"</LKState>" : @"</LKStateTransition>";
+    NSRange sec = [xml rangeOfString:sectionOpenTag];
+    if (sec.location == NSNotFound) return NO;
+    NSRange closeR = [xml rangeOfString:closeTag options:0
+                                  range:NSMakeRange(NSMaxRange(sec), xml.length - NSMaxRange(sec))];
+    if (closeR.location == NSNotFound) return NO;
+    NSRange body = NSMakeRange(NSMaxRange(sec), closeR.location - NSMaxRange(sec));
+    NSRange selfClose = [xml rangeOfString:@"<elements/>" options:0 range:body];
+    if (selfClose.location != NSNotFound) {
+        NSRange ls = [xml lineRangeForRange:NSMakeRange(selfClose.location, 0)];
+        NSString *indent = [xml substringWithRange:NSMakeRange(ls.location, selfClose.location - ls.location)];
+        if (indent.length > 40 || [indent rangeOfString:@"<"].location != NSNotFound) indent = @"        ";
+        NSString *replacement = [NSString stringWithFormat:@"<elements>\n%@%@</elements>", block, indent];
+        [xml replaceCharactersInRange:selfClose withString:replacement];
+        return YES;
+    }
+    NSRange openEl = [xml rangeOfString:@"<elements>" options:0 range:body];
+    if (openEl.location == NSNotFound) return NO;
+    NSRange closeEl = [xml rangeOfString:@"</elements>" options:0
+                                  range:NSMakeRange(NSMaxRange(openEl), closeR.location - NSMaxRange(openEl))];
+    if (closeEl.location == NSNotFound) return NO;
+    NSRange closeLine = [xml lineRangeForRange:NSMakeRange(closeEl.location, 0)];
+    NSString *b = [block hasSuffix:@"\n"] ? block : [block stringByAppendingString:@"\n"];
+    NSUInteger insertAt = closeLine.location;
+    NSString *prefix = @"";
+    if (closeLine.location <= openEl.location) {
+        insertAt = closeEl.location;
+        prefix = @"\n";
+    } else if (insertAt > 0 && [xml characterAtIndex:insertAt - 1] != '\n') {
+        prefix = @"\n";
+    }
+    [xml insertString:[prefix stringByAppendingString:b] atIndex:insertAt];
+    return YES;
+}
+
 // Collections packs built with CAPlayground sometimes put a full-screen opaque
-// backdrop layer in the Floating plane. PosterBoard composites that plane above
-// the lock-screen clock, hiding the clock (Checkr1n's Basic Layer 1). Relocate
-// such backdrop-only layers into the Background plane and drop their Floating
-// state references; artwork layers in Floating stay untouched and still draw
-// above the moved backdrop.
+// backdrop layer in the Floating plane, either a solid color (Checkr1n) or an
+// opaque full-canvas image (OppoFindX7Ultra). PosterBoard composites Floating
+// above the lock-screen clock, hiding it. Relocate those backdrops into the
+// Background plane, carry their state setters/transitions across, and copy
+// referenced image assets alongside. Transparent Floating artwork stays put.
 static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSString *backgroundPath, BOOL *changed) {
     NSData *fData = [NSData dataWithContentsOfFile:floatingPath];
     NSData *bData = [NSData dataWithContentsOfFile:backgroundPath];
@@ -789,6 +947,8 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
     double canvasH = [canvasParts[3] doubleValue];
     if (canvasW <= 0 || canvasH <= 0) return YES;
 
+    NSString *floatingDir = floatingPath.stringByDeletingLastPathComponent;
+    NSString *backgroundDir = backgroundPath.stringByDeletingLastPathComponent;
     NSMutableString *fMut = [fText mutableCopy];
     NSMutableString *bMut = [bText mutableCopy];
     BOOL movedAny = NO;
@@ -811,28 +971,51 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
             if (!ident.length) continue;
             if ([ident isEqualToString:@"__capRootLayer__"]) continue;
             if ([node rangeOfString:@"<sublayers"].location != NSNotFound) continue;
-            if ([node rangeOfString:@"<contents"].location != NSNotFound) continue;
-            if ([node rangeOfString:@"<CGImage"].location != NSNotFound) continue;
             NSArray<NSString *> *bounds = TMNumericComponents(attrs[@"bounds"]);
             NSArray<NSString *> *pos = TMNumericComponents(attrs[@"position"]);
             if (bounds.count < 4 || pos.count < 2) continue;
             double w = [bounds[2] doubleValue], h = [bounds[3] doubleValue];
             double px = [pos[0] doubleValue], py = [pos[1] doubleValue];
-            if (fabs(w - canvasW) > 1.0 || fabs(h - canvasH) > 1.0) continue;
-            if (fabs(px - canvasW / 2.0) > 2.0 || fabs(py - canvasH / 2.0) > 2.0) continue;
+            if (w < canvasW * 0.95 || h < canvasH * 0.95) continue;
+            if (w > canvasW * 1.25 || h > canvasH * 1.25) continue;
+            if (fabs(px - canvasW / 2.0) > MAX(2.0, canvasW * 0.02)) continue;
+            if (fabs(py - canvasH / 2.0) > MAX(2.0, canvasH * 0.02)) continue;
             double opacity = attrs[@"opacity"] ? [attrs[@"opacity"] doubleValue] : 1.0;
             if (opacity < 0.5) continue;
-            NSArray<NSString *> *bg = TMNumericComponents(attrs[@"backgroundColor"]);
-            if (bg.count < 3) continue;
-            if (bg.count >= 4 && [bg[3] doubleValue] < 0.9) continue;
+            if (!TMLayerVisibleInLockStates(fMut, ident)) continue;
+
+            NSString *assetSrc = nil;
+            BOOL opaque = NO;
+            if ([node rangeOfString:@"<CGImage"].location != NSNotFound) {
+                NSString *src = TMCGImageSourceInNode(node);
+                NSString *srcPath = nil;
+                if (src.length && TMResolveCAAssetSource(src, floatingDir, &srcPath)) {
+                    opaque = TMImageIsFullyOpaque(srcPath);
+                    if (opaque) assetSrc = src;
+                }
+            } else if ([node rangeOfString:@"<contents"].location == NSNotFound) {
+                NSArray<NSString *> *bg = TMNumericComponents(attrs[@"backgroundColor"]);
+                opaque = bg.count >= 3 && (bg.count < 4 || [bg[3] doubleValue] >= 0.9);
+            }
+            if (!opaque) continue;
             if ([bMut rangeOfString:[NSString stringWithFormat:@"id=\"%@\"", ident]].location != NSNotFound) continue;
-            candidate = @{ @"id": ident, @"range": [NSValue valueWithRange:nr], @"node": node };
+            candidate = @{ @"id": ident, @"range": [NSValue valueWithRange:nr], @"node": node,
+                           @"asset": assetSrc ?: @"" };
             break;
         }
         if (!candidate) break;
         NSString *ident = candidate[@"id"];
+        NSString *assetSrc = candidate[@"asset"];
         NSRange nr = [candidate[@"range"] rangeValue];
         NSString *node = candidate[@"node"];
+
+        if (assetSrc.length) {
+            NSString *srcPath = nil, *dstPath = nil;
+            if (!TMResolveCAAssetSource(assetSrc, floatingDir, &srcPath)) return NO;
+            dstPath = [backgroundDir stringByAppendingPathComponent:assetSrc];
+            if (!TMPathInside(dstPath, backgroundDir)) return NO;
+            if (!TMCopyAssetPreservingOwnership(srcPath, dstPath, backgroundDir)) return NO;
+        }
 
         NSRange statePatternSearch = [bMut rangeOfString:@"</sublayers>"];
         if (statePatternSearch.location == NSNotFound) break;
@@ -850,7 +1033,8 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
         NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
         if (cut.length <= fMut.length) [fMut deleteCharactersInRange:cut];
 
-        // Drop every Floating state and transition keyed to the moved layer.
+        // Move every state setter and transition keyed to the layer over to
+        // the matching Background state/transition instead of dropping it.
         NSString *escaped = [NSRegularExpression escapedPatternForString:ident];
         NSArray<NSString *> *patterns = @[
             [NSString stringWithFormat:@"<LKStateSetValue\\b[^>]*targetId=\"%@\"[^>]*>.*?</LKStateSetValue>", escaped],
@@ -868,6 +1052,11 @@ static BOOL TMMoveOpaqueFloatingLayersToBackground(NSString *floatingPath, NSStr
                 NSRange le = [fMut lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
                 NSRange rc = NSMakeRange(ls.location, NSMaxRange(le) - ls.location);
                 if (rc.length > fMut.length) break;
+                NSString *block = [fMut substringWithRange:rc];
+                NSString *sectionTag = TMSectionOpenTagBefore(fMut, r.location);
+                if (sectionTag.length) {
+                    (void)TMInsertElementBlockIntoSection(bMut, sectionTag, block);
+                }
                 [fMut deleteCharactersInRange:rc];
             }
         }
@@ -2755,7 +2944,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             return;
         }
     }
-    if (schema < 13) {
+    if (schema < 14) {
         BOOL configChanged = NO;
         NSError *configErr = nil;
         if (![self relocateOpaqueFloatingBackdropsInConfigurationsForRecords:updatedManifest
@@ -2763,7 +2952,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                                                                       changed:&configChanged
                                                                         error:&configErr]) {
             NSLog(@"[tendiesd] configuration backdrop relocation failed: %@", TMExtractErrorMessage(configErr));
-            NSInteger retrySchema = MAX(schema, (NSInteger)12);
+            NSInteger retrySchema = MAX(schema, (NSInteger)13);
             if (![self saveManifest:updatedManifest version:retrySchema]) {
                 NSLog(@"[tendiesd] could not save intermediate schema %ld manifest", (long)retrySchema);
             }

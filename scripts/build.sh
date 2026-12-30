@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.18}"
+VERSION="${VERSION:-1.4.19}"
 SDK="${IOS_SDK:-$ROOT/.toolchain/iPhoneOS16.5.sdk}"
 LDID="${LDID:-$ROOT/.toolchain/ldid}"
 MIN_IOS="${MIN_IOS:-16.0}"
@@ -44,6 +44,8 @@ clang "${TARGET[@]}" "${DAEMON_FLAGS[@]}" \
 	"$ROOT/Sources/daemon/TMUtil.m" \
 	"$OBJ"/miniz*.o \
 	-framework Foundation \
+	-framework CoreGraphics \
+	-framework ImageIO \
 	-lsqlite3 \
 	-o "$BUILD/tendiesd"
 
