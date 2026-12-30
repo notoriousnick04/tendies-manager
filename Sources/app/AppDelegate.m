@@ -2,11 +2,54 @@
 #import "TMWallpapersViewController.h"
 #import "TMCommunityViewController.h"
 #import "TMDebugViewController.h"
+#import "TMTheme.h"
 
 @implementation AppDelegate
 
+- (void)applyGlobalAppearance {
+    UIColor *accent = [TMTheme accentColor];
+    self.window.tintColor = accent;
+
+    UIUserInterfaceStyle style = UIUserInterfaceStyleUnspecified;
+    self.window.overrideUserInterfaceStyle = style;
+
+    UINavigationBarAppearance *navAppearance = [[UINavigationBarAppearance alloc] init];
+    [navAppearance configureWithDefaultBackground];
+    navAppearance.largeTitleTextAttributes = @{
+        NSFontAttributeName: [TMTheme roundedFontOfSize:34 weight:UIFontWeightBold],
+        NSForegroundColorAttributeName: UIColor.labelColor
+    };
+    navAppearance.titleTextAttributes = @{
+        NSFontAttributeName: [TMTheme roundedFontOfSize:17 weight:UIFontWeightSemibold],
+        NSForegroundColorAttributeName: UIColor.labelColor
+    };
+    [UINavigationBar.appearance setStandardAppearance:navAppearance];
+    [UINavigationBar.appearance setCompactAppearance:navAppearance];
+    [UINavigationBar.appearance setScrollEdgeAppearance:navAppearance];
+
+    UITabBarAppearance *tabAppearance = [[UITabBarAppearance alloc] init];
+    [tabAppearance configureWithDefaultBackground];
+    UITabBarItemAppearance *itemAppearance = tabAppearance.stackedLayoutAppearance;
+    itemAppearance.selected.iconColor = accent;
+    itemAppearance.selected.titleTextAttributes = @{
+        NSForegroundColorAttributeName: accent,
+        NSFontAttributeName: [TMTheme roundedFontOfSize:10 weight:UIFontWeightSemibold]
+    };
+    itemAppearance.normal.iconColor = UIColor.secondaryLabelColor;
+    itemAppearance.normal.titleTextAttributes = @{
+        NSForegroundColorAttributeName: UIColor.secondaryLabelColor,
+        NSFontAttributeName: [TMTheme roundedFontOfSize:10 weight:UIFontWeightMedium]
+    };
+    tabAppearance.stackedLayoutAppearance = itemAppearance;
+    tabAppearance.inlineLayoutAppearance = itemAppearance;
+    tabAppearance.compactInlineLayoutAppearance = itemAppearance;
+    [UITabBar.appearance setStandardAppearance:tabAppearance];
+    [UITabBar.appearance setScrollEdgeAppearance:tabAppearance];
+}
+
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    [self applyGlobalAppearance];
 
     TMWallpapersViewController *installed = [[TMWallpapersViewController alloc] init];
     UINavigationController *installedNav = [[UINavigationController alloc] initWithRootViewController:installed];

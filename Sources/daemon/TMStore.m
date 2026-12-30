@@ -9,7 +9,7 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.14";
+NSString *const TMDaemonVersion = @"1.4.15";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";

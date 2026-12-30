@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.14}"
+VERSION="${VERSION:-1.4.15}"
 SDK="${IOS_SDK:-$ROOT/.toolchain/iPhoneOS16.5.sdk}"
 LDID="${LDID:-$ROOT/.toolchain/ldid}"
 MIN_IOS="${MIN_IOS:-16.0}"
@@ -53,6 +53,7 @@ clang "${TARGET[@]}" "${DAEMON_FLAGS[@]}" \
 	"$ROOT/Sources/app/AppDelegate.m" \
 	"$ROOT/Sources/app/TMClient.m" \
 	"$ROOT/Sources/app/TMCollectionsRefresh.m" \
+	"$ROOT/Sources/app/TMTheme.m" \
 	"$ROOT/Sources/app/TMDiagnosticsReporter.m" \
 	"$ROOT/Sources/app/TMDebugViewController.m" \
 	"$ROOT/Sources/app/TMWallpapersViewController.m" \

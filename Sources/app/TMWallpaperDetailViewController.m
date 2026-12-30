@@ -2,6 +2,7 @@
 #import "TMCommunityViewController.h"
 #import "TMClient.h"
 #import "TMCollectionsRefresh.h"
+#import "TMTheme.h"
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -205,21 +206,27 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
 
 @end
 
+#pragma mark - Detail controller
+
 @interface TMWallpaperDetailViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) TMCommunityWallpaper *wallpaper;
 @property (nonatomic, strong) TMCommunityCatalog *catalog;
 @property (nonatomic, strong) TMClient *client;
 
 @property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *previewShadow;
 @property (nonatomic, strong) UIView *previewContainer;
 @property (nonatomic, strong) UIImageView *frameView;
 @property (nonatomic, strong) UIActivityIndicatorView *previewSpinner;
 @property (nonatomic, strong) UILabel *previewStatusLabel;
+@property (nonatomic, strong) UILabel *liveBadge;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *creatorLabel;
-@property (nonatomic, strong) UILabel *metaLabel;
 @property (nonatomic, strong) UILabel *descriptionLabel;
-@property (nonatomic, strong) UIButton *installButton;
+@property (nonatomic, strong) UILabel *dateLabel;
+@property (nonatomic, strong) UIStackView *chipsRow;
+@property (nonatomic, strong) UIVisualEffectView *installBar;
+@property (nonatomic, strong) TMGradientButton *installButton;
 @property (nonatomic, strong) UIActivityIndicatorView *installSpinner;
 @property (nonatomic, strong, nullable) NSURLSessionDataTask *previewDataTask;
 @property (nonatomic, strong, nullable) TMGIFAnimator *animator;
@@ -249,20 +256,37 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     [super viewDidLoad];
     self.title = @"Preview";
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+    self.navigationController.navigationBar.prefersLargeTitles = NO;
     self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
     self.scrollView = [[UIScrollView alloc] init];
     self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
     self.scrollView.alwaysBounceVertical = YES;
+    self.scrollView.showsVerticalScrollIndicator = YES;
+    UIEdgeInsets scrollInset = self.scrollView.contentInset;
+    scrollInset.bottom = 8.0;
+    self.scrollView.contentInset = scrollInset;
     [self.view addSubview:self.scrollView];
+
+    // Hero preview with ambient shadow.
+    self.previewShadow = [[UIView alloc] init];
+    self.previewShadow.translatesAutoresizingMaskIntoConstraints = NO;
+    self.previewShadow.backgroundColor = UIColor.blackColor;
+    self.previewShadow.layer.cornerRadius = 26.0;
+    self.previewShadow.layer.cornerCurve = kCACornerCurveContinuous;
+    [TMTheme applyCardShadowToLayer:self.previewShadow.layer];
+    self.previewShadow.layer.shadowOpacity = 0.22f;
+    self.previewShadow.layer.shadowRadius = 18.0;
+    self.previewShadow.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    [self.scrollView addSubview:self.previewShadow];
 
     self.previewContainer = [[UIView alloc] init];
     self.previewContainer.translatesAutoresizingMaskIntoConstraints = NO;
     self.previewContainer.backgroundColor = UIColor.blackColor;
-    self.previewContainer.layer.cornerRadius = 24;
+    self.previewContainer.layer.cornerRadius = 26.0;
+    self.previewContainer.layer.cornerCurve = kCACornerCurveContinuous;
     self.previewContainer.clipsToBounds = YES;
-    self.previewContainer.layer.borderWidth = 0.5;
-    self.previewContainer.layer.borderColor = UIColor.separatorColor.CGColor;
+    [self.previewShadow addSubview:self.previewContainer];
 
     self.frameView = [[UIImageView alloc] init];
     self.frameView.translatesAutoresizingMaskIntoConstraints = NO;
@@ -285,52 +309,136 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     self.previewStatusLabel.hidden = YES;
     [self.previewContainer addSubview:self.previewStatusLabel];
 
+    self.liveBadge = [TMTheme pillLabelWithText:@"LIVE PREVIEW"
+                                         symbol:@"play.circle.fill"
+                                      textColor:UIColor.whiteColor
+                                backgroundColor:[UIColor colorWithWhite:0.0 alpha:0.42]];
+    self.liveBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    self.liveBadge.hidden = (self.wallpaper.previewURL == nil);
+    [self.previewContainer addSubview:self.liveBadge];
+
+    // Info card.
+    UIView *infoCard = [[UIView alloc] init];
+    infoCard.translatesAutoresizingMaskIntoConstraints = NO;
+    infoCard.backgroundColor = [TMTheme cardColor];
+    infoCard.layer.cornerRadius = 22.0;
+    infoCard.layer.cornerCurve = kCACornerCurveContinuous;
+    infoCard.layer.borderWidth = 0.5;
+    infoCard.layer.borderColor = [TMTheme cardStrokeColor].CGColor;
+    [self.scrollView addSubview:infoCard];
+
     self.nameLabel = [[UILabel alloc] init];
-    self.nameLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
+    self.nameLabel.font = [TMTheme roundedFontOfSize:25 weight:UIFontWeightBold];
     self.nameLabel.textColor = UIColor.labelColor;
     self.nameLabel.numberOfLines = 0;
     self.nameLabel.text = self.wallpaper.name;
 
-    self.creatorLabel = [[UILabel alloc] init];
-    self.creatorLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-    self.creatorLabel.textColor = UIColor.secondaryLabelColor;
-    self.creatorLabel.numberOfLines = 0;
-    self.creatorLabel.text = [NSString stringWithFormat:@"by %@", self.wallpaper.creator];
+    UIImageView *avatarView = [[UIImageView alloc] init];
+    avatarView.translatesAutoresizingMaskIntoConstraints = NO;
+    avatarView.image = [TMTheme iconTileWithSymbol:@"person.fill"
+                                               size:28.0
+                                             colors:[TMTheme accentGradientColors]
+                                       cornerRadius:14.0];
+    [avatarView.widthAnchor constraintEqualToConstant:28.0].active = YES;
+    [avatarView.heightAnchor constraintEqualToConstant:28.0].active = YES;
 
-    self.metaLabel = [[UILabel alloc] init];
-    self.metaLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
-    self.metaLabel.textColor = UIColor.tertiaryLabelColor;
-    self.metaLabel.numberOfLines = 0;
-    self.metaLabel.text = @"Animated preview · CAPlayground Community";
+    self.creatorLabel = [[UILabel alloc] init];
+    self.creatorLabel.font = [TMTheme roundedFontOfSize:14 weight:UIFontWeightSemibold];
+    self.creatorLabel.textColor = UIColor.secondaryLabelColor;
+    self.creatorLabel.numberOfLines = 1;
+    self.creatorLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.creatorLabel.text = self.wallpaper.creator;
+    [self.creatorLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    UILabel *byLabel = [[UILabel alloc] init];
+    byLabel.text = @"by";
+    byLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    byLabel.textColor = UIColor.tertiaryLabelColor;
+
+    UIStackView *creatorRow = [[UIStackView alloc] initWithArrangedSubviews:@[ avatarView, byLabel, self.creatorLabel ]];
+    creatorRow.axis = UILayoutConstraintAxisHorizontal;
+    creatorRow.alignment = UIStackViewAlignmentCenter;
+    creatorRow.spacing = 6.0;
+    [creatorRow setCustomSpacing:8.0 afterView:avatarView];
+
+    self.chipsRow = [[UIStackView alloc] init];
+    self.chipsRow.axis = UILayoutConstraintAxisHorizontal;
+    self.chipsRow.alignment = UIStackViewAlignmentCenter;
+    self.chipsRow.spacing = 6.0;
+    [self populateChips];
+
+    UIView *divider = [[UIView alloc] init];
+    divider.translatesAutoresizingMaskIntoConstraints = NO;
+    divider.backgroundColor = UIColor.separatorColor;
+    [divider.heightAnchor constraintEqualToConstant:0.5].active = YES;
+
+    UILabel *aboutLabel = [[UILabel alloc] init];
+    aboutLabel.text = @"ABOUT";
+    aboutLabel.font = [TMTheme roundedFontOfSize:11 weight:UIFontWeightBold];
+    aboutLabel.textColor = UIColor.tertiaryLabelColor;
 
     self.descriptionLabel = [[UILabel alloc] init];
-    self.descriptionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
-    self.descriptionLabel.textColor = UIColor.labelColor;
     self.descriptionLabel.numberOfLines = 0;
-    self.descriptionLabel.text = self.wallpaper.summary.length > 0 ? self.wallpaper.summary : @"No description provided.";
+    self.descriptionLabel.textColor = UIColor.labelColor;
+    NSString *summary = self.wallpaper.summary.length > 0 ? self.wallpaper.summary : @"No description provided.";
+    NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
+    para.lineSpacing = 3.0;
+    self.descriptionLabel.attributedText = [[NSAttributedString alloc] initWithString:summary attributes:@{
+        NSFontAttributeName: [UIFont preferredFontForTextStyle:UIFontTextStyleBody],
+        NSForegroundColorAttributeName: UIColor.labelColor,
+        NSParagraphStyleAttributeName: para
+    }];
 
-    UIStackView *textStack = [[UIStackView alloc] initWithArrangedSubviews:@[
-        self.nameLabel, self.creatorLabel, self.metaLabel, self.descriptionLabel
-    ]];
-    textStack.translatesAutoresizingMaskIntoConstraints = NO;
-    textStack.axis = UILayoutConstraintAxisVertical;
-    textStack.alignment = UIStackViewAlignmentFill;
-    textStack.spacing = 4;
-    [textStack setCustomSpacing:14 afterView:self.metaLabel];
+    NSMutableArray<UIView *> *infoViews = [NSMutableArray arrayWithObjects:
+        self.nameLabel, creatorRow, self.chipsRow, divider, aboutLabel, self.descriptionLabel, nil];
 
-    [self.scrollView addSubview:self.previewContainer];
-    [self.scrollView addSubview:textStack];
+    if (self.wallpaper.date > 0) {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:self.wallpaper.date];
+        NSString *dateText = [NSDateFormatter localizedStringFromDate:date
+                                                            dateStyle:NSDateFormatterLongStyle
+                                                            timeStyle:NSDateFormatterNoStyle];
+        UIImageView *calIcon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"calendar"]];
+        calIcon.tintColor = UIColor.tertiaryLabelColor;
+        calIcon.contentMode = UIViewContentModeScaleAspectFit;
+        [calIcon.widthAnchor constraintEqualToConstant:13.0].active = YES;
+        [calIcon.heightAnchor constraintEqualToConstant:13.0].active = YES;
+        self.dateLabel = [[UILabel alloc] init];
+        self.dateLabel.text = dateText;
+        self.dateLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption2];
+        self.dateLabel.textColor = UIColor.tertiaryLabelColor;
+        UIStackView *dateRow = [[UIStackView alloc] initWithArrangedSubviews:@[ calIcon, self.dateLabel ]];
+        dateRow.axis = UILayoutConstraintAxisHorizontal;
+        dateRow.alignment = UIStackViewAlignmentCenter;
+        dateRow.spacing = 5.0;
+        [infoViews addObject:dateRow];
+    }
 
-    self.installButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIStackView *infoStack = [[UIStackView alloc] initWithArrangedSubviews:infoViews];
+    infoStack.translatesAutoresizingMaskIntoConstraints = NO;
+    infoStack.axis = UILayoutConstraintAxisVertical;
+    infoStack.alignment = UIStackViewAlignmentFill;
+    infoStack.spacing = 10.0;
+    [infoStack setCustomSpacing:12.0 afterView:self.nameLabel];
+    [infoStack setCustomSpacing:14.0 afterView:self.chipsRow];
+    [infoStack setCustomSpacing:14.0 afterView:divider];
+    [infoStack setCustomSpacing:6.0 afterView:aboutLabel];
+    [infoCard addSubview:infoStack];
+
+    // Sticky install bar.
+    self.installBar = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+    self.installBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:self.installBar];
+
+    UIView *hairline = [[UIView alloc] init];
+    hairline.translatesAutoresizingMaskIntoConstraints = NO;
+    hairline.backgroundColor = UIColor.separatorColor;
+    [self.installBar.contentView addSubview:hairline];
+
+    self.installButton = [[TMGradientButton alloc] initWithTitle:@"Install Wallpaper" symbol:@"arrow.down.circle.fill"];
     self.installButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.installButton setTitle:@"Install Wallpaper" forState:UIControlStateNormal];
-    [self.installButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [self.installButton setTitleColor:UIColor.whiteColor forState:UIControlStateDisabled];
-    self.installButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-    self.installButton.backgroundColor = UIColor.systemBlueColor;
-    self.installButton.layer.cornerRadius = 15;
+    self.installButton.cornerRadius = 16.0;
     [self.installButton addTarget:self action:@selector(didTapInstall) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.installButton];
+    [self.installBar.contentView addSubview:self.installButton];
 
     self.installSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     self.installSpinner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -339,21 +447,21 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     [self.installButton addSubview:self.installSpinner];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    NSLayoutConstraint *previewWidth = [self.previewContainer.widthAnchor constraintEqualToConstant:300];
-    previewWidth.priority = UILayoutPriorityDefaultHigh;
-
     [NSLayoutConstraint activateConstraints:@[
         [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
         [self.scrollView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [self.scrollView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.installButton.topAnchor constant:-12],
+        [self.scrollView.bottomAnchor constraintEqualToAnchor:self.installBar.topAnchor],
 
-        [self.previewContainer.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:16],
-        [self.previewContainer.centerXAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.centerXAnchor],
-        [self.previewContainer.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:32],
-        [self.previewContainer.trailingAnchor constraintLessThanOrEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-32],
-        previewWidth,
-        [self.previewContainer.heightAnchor constraintEqualToAnchor:self.previewContainer.widthAnchor multiplier:19.5 / 9.0],
+        [self.previewShadow.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor constant:16.0],
+        [self.previewShadow.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:20.0],
+        [self.previewShadow.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-20.0],
+        [self.previewShadow.heightAnchor constraintEqualToAnchor:self.previewShadow.widthAnchor multiplier:19.5 / 9.0],
+
+        [self.previewContainer.topAnchor constraintEqualToAnchor:self.previewShadow.topAnchor],
+        [self.previewContainer.leadingAnchor constraintEqualToAnchor:self.previewShadow.leadingAnchor],
+        [self.previewContainer.trailingAnchor constraintEqualToAnchor:self.previewShadow.trailingAnchor],
+        [self.previewContainer.bottomAnchor constraintEqualToAnchor:self.previewShadow.bottomAnchor],
 
         [self.frameView.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor],
         [self.frameView.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor],
@@ -364,25 +472,77 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
         [self.previewSpinner.centerYAnchor constraintEqualToAnchor:self.previewContainer.centerYAnchor],
 
         [self.previewStatusLabel.centerYAnchor constraintEqualToAnchor:self.previewContainer.centerYAnchor],
-        [self.previewStatusLabel.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor constant:24],
-        [self.previewStatusLabel.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor constant:-24],
+        [self.previewStatusLabel.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor constant:24.0],
+        [self.previewStatusLabel.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor constant:-24.0],
 
-        [textStack.topAnchor constraintEqualToAnchor:self.previewContainer.bottomAnchor constant:16],
-        [textStack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:24],
-        [textStack.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-24],
-        [textStack.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-20],
+        [self.liveBadge.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor constant:12.0],
+        [self.liveBadge.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor constant:12.0],
 
-        [self.installButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
-        [self.installButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
-        [self.installButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
-        [self.installButton.heightAnchor constraintEqualToConstant:52],
+        [infoCard.topAnchor constraintEqualToAnchor:self.previewShadow.bottomAnchor constant:18.0],
+        [infoCard.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:20.0],
+        [infoCard.trailingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.trailingAnchor constant:-20.0],
+        [infoCard.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor constant:-20.0],
 
-        [self.installSpinner.trailingAnchor constraintEqualToAnchor:self.installButton.trailingAnchor constant:-18],
+        [infoStack.topAnchor constraintEqualToAnchor:infoCard.topAnchor constant:18.0],
+        [infoStack.leadingAnchor constraintEqualToAnchor:infoCard.leadingAnchor constant:18.0],
+        [infoStack.trailingAnchor constraintEqualToAnchor:infoCard.trailingAnchor constant:-18.0],
+        [infoStack.bottomAnchor constraintEqualToAnchor:infoCard.bottomAnchor constant:-18.0],
+
+        [self.installBar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.installBar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.installBar.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [hairline.topAnchor constraintEqualToAnchor:self.installBar.contentView.topAnchor],
+        [hairline.leadingAnchor constraintEqualToAnchor:self.installBar.contentView.leadingAnchor],
+        [hairline.trailingAnchor constraintEqualToAnchor:self.installBar.contentView.trailingAnchor],
+        [hairline.heightAnchor constraintEqualToConstant:0.5],
+
+        [self.installButton.topAnchor constraintEqualToAnchor:self.installBar.contentView.topAnchor constant:12.0],
+        [self.installButton.leadingAnchor constraintEqualToAnchor:self.installBar.contentView.leadingAnchor constant:20.0],
+        [self.installButton.trailingAnchor constraintEqualToAnchor:self.installBar.contentView.trailingAnchor constant:-20.0],
+        [self.installButton.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12.0],
+        [self.installButton.heightAnchor constraintEqualToConstant:52.0],
+
+        [self.installSpinner.trailingAnchor constraintEqualToAnchor:self.installButton.trailingAnchor constant:-18.0],
         [self.installSpinner.centerYAnchor constraintEqualToAnchor:self.installButton.centerYAnchor]
     ]];
 
+    self.liveBadge.userInteractionEnabled = NO;
     [self loadPreview];
     [self refreshInstalledState];
+}
+
+- (void)populateChips {
+    for (UIView *view in [self.chipsRow.arrangedSubviews copy]) {
+        [self.chipsRow removeArrangedSubview:view];
+        [view removeFromSuperview];
+    }
+    NSMutableArray<UILabel *> *chips = [NSMutableArray array];
+    if (self.wallpaper.previewURL) {
+        [chips addObject:(UILabel *)[TMTheme pillLabelWithText:@"Animated"
+                                                         symbol:@"play.circle.fill"
+                                                      textColor:UIColor.secondaryLabelColor
+                                                backgroundColor:[TMTheme mutedFillColor]]];
+    }
+    [chips addObject:(UILabel *)[TMTheme pillLabelWithText:@"19.5 : 9"
+                                                    symbol:@"aspectratio"
+                                                 textColor:UIColor.secondaryLabelColor
+                                           backgroundColor:[TMTheme mutedFillColor]]];
+    NSString *source = self.wallpaper.source.length > 0 ? self.wallpaper.source : @"Community";
+    if (source.length > 12) source = [[source substringToIndex:11] stringByAppendingString:@"…"];
+    [chips addObject:(UILabel *)[TMTheme pillLabelWithText:source
+                                                    symbol:@"square.stack.3d.up.fill"
+                                                 textColor:UIColor.secondaryLabelColor
+                                           backgroundColor:[TMTheme mutedFillColor]]];
+
+    for (UILabel *chip in chips) {
+        chip.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.chipsRow addArrangedSubview:chip];
+    }
+    UIView *spacer = [[UIView alloc] init];
+    spacer.translatesAutoresizingMaskIntoConstraints = NO;
+    [spacer setContentHuggingPriority:UILayoutPriorityDefaultLow - 1 forAxis:UILayoutConstraintAxisHorizontal];
+    [self.chipsRow addArrangedSubview:spacer];
 }
 
 #pragma mark - Preview
@@ -411,7 +571,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
-                    TMGIFAnimator *animator = [[TMGIFAnimator alloc] initWithData:data maxPixel:360.0];
+                    TMGIFAnimator *animator = [[TMGIFAnimator alloc] initWithData:data maxPixel:480.0];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         TMWallpaperDetailViewController *strongSelf = weakSelf;
                         if (!strongSelf) {
@@ -448,6 +608,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     self.frameView.image = nil;
     self.previewStatusLabel.text = message;
     self.previewStatusLabel.hidden = NO;
+    self.liveBadge.hidden = YES;
 }
 
 #pragma mark - Daemon state
@@ -470,32 +631,48 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     }];
 }
 
+- (void)updateInstallButtonAppearance {
+    if (self.installed) {
+        self.installButton.disabledOpacity = 0.9;
+        [self.installButton setGradientColors:@[ [TMTheme successColor], [UIColor colorWithRed:0.13 green:0.62 blue:0.40 alpha:1.0] ]];
+        [self.installButton setButtonTitle:@"Installed" symbol:@"checkmark.circle.fill"];
+        self.installButton.enabled = NO;
+    } else if (self.installing) {
+        self.installButton.disabledOpacity = 0.72;
+        [self.installButton setGradientColors:[TMTheme accentGradientColors]];
+        self.installButton.enabled = NO;
+    } else {
+        self.installButton.disabledOpacity = 0.55;
+        [self.installButton setGradientColors:[TMTheme accentGradientColors]];
+        [self.installButton setButtonTitle:@"Install Wallpaper" symbol:@"arrow.down.circle.fill"];
+        self.installButton.enabled = YES;
+    }
+}
+
 - (void)setInstalling:(BOOL)installing {
     _installing = installing;
-    self.installButton.enabled = !installing && !self.installed;
     if (installing) {
-        self.installButton.backgroundColor = UIColor.systemGrayColor;
         [self.installSpinner startAnimating];
     } else {
         [self.installSpinner stopAnimating];
-        self.installButton.backgroundColor = self.installed ? UIColor.systemGrayColor : UIColor.systemBlueColor;
     }
+    [self updateInstallButtonAppearance];
 }
 
 - (void)markInstalled {
     if (self.installed) return;
     self.installed = YES;
     _installing = NO;
-    [self.installButton setTitle:@"Installed" forState:UIControlStateNormal];
-    self.installButton.enabled = NO;
-    self.installButton.backgroundColor = UIColor.systemGrayColor;
     [self.installSpinner stopAnimating];
+    [self updateInstallButtonAppearance];
 }
 
 - (void)didTapInstall {
     if (self.installing || self.installed) return;
+    UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [haptic impactOccurred];
     self.installing = YES;
-    [self.installButton setTitle:@"Downloading…" forState:UIControlStateNormal];
+    [self.installButton setButtonTitle:@"Downloading…" symbol:@"arrow.down.circle"];
 
     TMCommunityWallpaper *item = self.wallpaper;
     NSString *safeID = item.wallpaperID.length ? item.wallpaperID : NSUUID.UUID.UUIDString;
@@ -512,11 +689,10 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
         if (!strongSelf) return;
         if (error) {
             strongSelf.installing = NO;
-            [strongSelf.installButton setTitle:@"Install Wallpaper" forState:UIControlStateNormal];
             [strongSelf showAlertWithTitle:@"Download Failed" message:error.localizedDescription];
             return;
         }
-        [strongSelf.installButton setTitle:@"Installing…" forState:UIControlStateNormal];
+        [strongSelf.installButton setButtonTitle:@"Installing…" symbol:@"arrow.down.circle"];
         [strongSelf.client sendRequestAsync:@{ @"op": @"install", @"path": tmpPath, @"name": item.name }
                                  completion:^(NSDictionary *resp, NSError *clientError) {
             TMWallpaperDetailViewController *s = weakSelf;
@@ -524,13 +700,11 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
             if (clientError) {
                 s.installing = NO;
-                [s.installButton setTitle:@"Install Wallpaper" forState:UIControlStateNormal];
                 [s showAlertWithTitle:@"Install Failed" message:clientError.localizedDescription];
                 return;
             }
             if (![resp[@"ok"] boolValue]) {
                 s.installing = NO;
-                [s.installButton setTitle:@"Install Wallpaper" forState:UIControlStateNormal];
                 NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
                 [s showAlertWithTitle:@"Install Failed" message:message];
                 return;

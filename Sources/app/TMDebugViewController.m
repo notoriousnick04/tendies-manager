@@ -1,16 +1,24 @@
 #import "TMDebugViewController.h"
 #import "TMClient.h"
 #import "TMDiagnosticsReporter.h"
+#import "TMTheme.h"
 
 @interface TMDebugViewController ()
 @property (nonatomic, strong) TMClient *client;
 @property (nonatomic, strong) UISegmentedControl *segments;
+@property (nonatomic, strong) UIView *statusCard;
+@property (nonatomic, strong) UIImageView *statusDot;
+@property (nonatomic, strong) UILabel *statusTitleLabel;
+@property (nonatomic, strong) UILabel *statusSubtitleLabel;
+@property (nonatomic, strong) UIView *textCard;
 @property (nonatomic, strong) UITextView *textView;
 @property (nonatomic, strong) UIBarButtonItem *menuButton;
 @property (nonatomic, strong, nullable) NSTimer *pollTimer;
 @property (nonatomic, copy) NSString *diagnosticsText;
+@property (nonatomic, copy) NSString *daemonSummary;
 @property (nonatomic, copy) NSString *tailText;
 @property (nonatomic, copy) NSString *bundleText;
+@property (nonatomic, assign) BOOL daemonOnline;
 @property (nonatomic, assign) BOOL fetching;
 @property (nonatomic, assign) NSUInteger tick;
 @end
@@ -22,6 +30,7 @@
     if (self) {
         _client = [TMClient sharedClient];
         _diagnosticsText = @"(loading diagnostics…)";
+        _daemonSummary = @"Local diagnostics · nothing leaves this device";
         _tailText = @"(loading tendiesd.log…)";
         _bundleText = @"Tap Refresh to collect a full local log bundle.";
     }
@@ -31,38 +40,122 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Debug";
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
     self.segments = [[UISegmentedControl alloc] initWithItems:@[ @"Live", @"Full Bundle" ]];
     self.segments.translatesAutoresizingMaskIntoConstraints = NO;
     self.segments.selectedSegmentIndex = 0;
+    self.segments.selectedSegmentTintColor = [TMTheme accentColor];
+    self.segments.backgroundColor = [TMTheme mutedFillColor];
+    [self.segments setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.secondaryLabelColor,
+        NSFontAttributeName: [TMTheme roundedFontOfSize:13 weight:UIFontWeightSemibold]
+    } forState:UIControlStateNormal];
+    [self.segments setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.whiteColor,
+        NSFontAttributeName: [TMTheme roundedFontOfSize:13 weight:UIFontWeightSemibold]
+    } forState:UIControlStateSelected];
     [self.segments addTarget:self action:@selector(segmentChanged) forControlEvents:UIControlEventValueChanged];
+    [self.view addSubview:self.segments];
+
+    // Status card.
+    self.statusCard = [[UIView alloc] init];
+    self.statusCard.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusCard.backgroundColor = [TMTheme cardColor];
+    self.statusCard.layer.cornerRadius = 18.0;
+    self.statusCard.layer.cornerCurve = kCACornerCurveContinuous;
+    self.statusCard.layer.borderWidth = 0.5;
+    self.statusCard.layer.borderColor = [TMTheme cardStrokeColor].CGColor;
+    [self.view addSubview:self.statusCard];
+
+    self.statusDot = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"circle.fill"]];
+    self.statusDot.translatesAutoresizingMaskIntoConstraints = NO;
+    self.statusDot.contentMode = UIViewContentModeScaleAspectFit;
+    self.statusDot.tintColor = UIColor.systemOrangeColor;
+    [self.statusDot.widthAnchor constraintEqualToConstant:10.0].active = YES;
+    [self.statusDot.heightAnchor constraintEqualToConstant:10.0].active = YES;
+
+    self.statusTitleLabel = [[UILabel alloc] init];
+    self.statusTitleLabel.font = [TMTheme roundedFontOfSize:15 weight:UIFontWeightSemibold];
+    self.statusTitleLabel.textColor = UIColor.labelColor;
+    self.statusTitleLabel.text = @"tendiesd · connecting…";
+
+    self.statusSubtitleLabel = [[UILabel alloc] init];
+    self.statusSubtitleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    self.statusSubtitleLabel.textColor = UIColor.secondaryLabelColor;
+    self.statusSubtitleLabel.numberOfLines = 1;
+    self.statusSubtitleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.statusSubtitleLabel.text = self.daemonSummary;
+
+    UIStackView *statusTextStack = [[UIStackView alloc] initWithArrangedSubviews:@[ self.statusTitleLabel, self.statusSubtitleLabel ]];
+    statusTextStack.axis = UILayoutConstraintAxisVertical;
+    statusTextStack.alignment = UIStackViewAlignmentLeading;
+    statusTextStack.spacing = 2.0;
+
+    UILabel *localBadge = [TMTheme pillLabelWithText:@"LOCAL ONLY"
+                                               symbol:@"lock.fill"
+                                            textColor:[TMTheme accentColor]
+                                      backgroundColor:[[TMTheme accentColor] colorWithAlphaComponent:0.13]];
+    localBadge.translatesAutoresizingMaskIntoConstraints = NO;
+    [localBadge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [localBadge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *statusRow = [[UIStackView alloc] initWithArrangedSubviews:@[ self.statusDot, statusTextStack, localBadge ]];
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
+    statusRow.axis = UILayoutConstraintAxisHorizontal;
+    statusRow.alignment = UIStackViewAlignmentCenter;
+    statusRow.spacing = 10.0;
+    [statusRow setCustomSpacing:8.0 afterView:self.statusDot];
+    [self.statusCard addSubview:statusRow];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [self.segments.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:4.0],
+        [self.segments.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.segments.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [self.segments.heightAnchor constraintEqualToConstant:36.0],
+
+        [self.statusCard.topAnchor constraintEqualToAnchor:self.segments.bottomAnchor constant:12.0],
+        [self.statusCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.statusCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+
+        [statusRow.topAnchor constraintEqualToAnchor:self.statusCard.topAnchor constant:12.0],
+        [statusRow.leadingAnchor constraintEqualToAnchor:self.statusCard.leadingAnchor constant:14.0],
+        [statusRow.trailingAnchor constraintEqualToAnchor:self.statusCard.trailingAnchor constant:-14.0],
+        [statusRow.bottomAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:-12.0]
+    ]];
+
+    // Log console card.
+    self.textCard = [[UIView alloc] init];
+    self.textCard.translatesAutoresizingMaskIntoConstraints = NO;
+    self.textCard.backgroundColor = [TMTheme cardColor];
+    self.textCard.layer.cornerRadius = 18.0;
+    self.textCard.layer.cornerCurve = kCACornerCurveContinuous;
+    self.textCard.layer.borderWidth = 0.5;
+    self.textCard.layer.borderColor = [TMTheme cardStrokeColor].CGColor;
+    [self.view addSubview:self.textCard];
 
     self.textView = [[UITextView alloc] init];
     self.textView.translatesAutoresizingMaskIntoConstraints = NO;
     self.textView.editable = NO;
     self.textView.selectable = YES;
     self.textView.alwaysBounceVertical = YES;
-    self.textView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.textView.backgroundColor = UIColor.clearColor;
+    self.textView.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightRegular];
     self.textView.textColor = UIColor.labelColor;
-    self.textView.backgroundColor = UIColor.secondarySystemBackgroundColor;
-    self.textView.layer.cornerRadius = 10;
-    self.textView.layer.masksToBounds = YES;
-    self.textView.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
+    self.textView.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
     self.textView.text = @"Loading…";
+    [self.textCard addSubview:self.textView];
 
-    [self.view addSubview:self.segments];
-    [self.view addSubview:self.textView];
-
-    UILayoutGuide *guide = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.segments.topAnchor constraintEqualToAnchor:guide.topAnchor constant:8],
-        [self.segments.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:16],
-        [self.segments.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-16],
-        [self.textView.topAnchor constraintEqualToAnchor:self.segments.bottomAnchor constant:8],
-        [self.textView.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:12],
-        [self.textView.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-12],
-        [self.textView.bottomAnchor constraintEqualToAnchor:guide.bottomAnchor constant:-8]
+        [self.textCard.topAnchor constraintEqualToAnchor:self.statusCard.bottomAnchor constant:12.0],
+        [self.textCard.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16.0],
+        [self.textCard.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16.0],
+        [self.textCard.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8.0],
+
+        [self.textView.topAnchor constraintEqualToAnchor:self.textCard.topAnchor constant:2.0],
+        [self.textView.leadingAnchor constraintEqualToAnchor:self.textCard.leadingAnchor constant:2.0],
+        [self.textView.trailingAnchor constraintEqualToAnchor:self.textCard.trailingAnchor constant:-2.0],
+        [self.textView.bottomAnchor constraintEqualToAnchor:self.textCard.bottomAnchor constant:-2.0]
     ]];
 
     __weak typeof(self) weakSelf = self;
@@ -106,6 +199,7 @@
         if (!self_ || self_.segments.selectedSegmentIndex != 0) return;
         [self_ refreshLive];
     }];
+    self.pollTimer.tolerance = 0.4;
 }
 
 - (void)segmentChanged {
@@ -130,6 +224,12 @@
     self.tick++;
 }
 
+- (void)updateStatusUI {
+    self.statusDot.tintColor = self.daemonOnline ? [TMTheme successColor] : UIColor.systemRedColor;
+    self.statusTitleLabel.text = self.daemonOnline ? @"tendiesd · online" : @"tendiesd · unreachable";
+    self.statusSubtitleLabel.text = self.daemonSummary;
+}
+
 - (void)fetchTail {
     if (self.fetching) return;
     self.fetching = YES;
@@ -139,11 +239,14 @@
         if (!self_) return;
         self_.fetching = NO;
         if (err) {
+            self_.daemonOnline = NO;
             self_.tailText = [@"tendiesd.log error: " stringByAppendingString:err.localizedDescription];
         } else if (![resp[@"ok"] boolValue]) {
+            self_.daemonOnline = NO;
             NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
             self_.tailText = [@"tendiesd.log error: " stringByAppendingString:message];
         } else {
+            self_.daemonOnline = YES;
             NSString *text = [resp[@"text"] isKindOfClass:NSString.class] ? resp[@"text"] : @"";
             NSString *mtime = [resp[@"mtime"] isKindOfClass:NSString.class] ? resp[@"mtime"] : @"?";
             NSNumber *size = [resp[@"size"] isKindOfClass:NSNumber.class] ? resp[@"size"] : @0;
@@ -151,6 +254,7 @@
                                 resp[@"path"] ?: @"?", size, mtime];
             self_.tailText = [header stringByAppendingString:text.length ? text : @"(empty)"];
         }
+        [self_ updateStatusUI];
         [self_ render];
     }];
 }
@@ -204,6 +308,9 @@
             self_.diagnosticsText = [@"Diagnostics error: " stringByAppendingString:message];
         } else {
             self_.diagnosticsText = [self_ formatDiagnostics:resp];
+            NSString *firstLine = [[self_.diagnosticsText componentsSeparatedByString:@"\n"] firstObject];
+            if (firstLine.length > 0) self_.daemonSummary = firstLine;
+            [self_ updateStatusUI];
         }
         [self_ render];
     }];
