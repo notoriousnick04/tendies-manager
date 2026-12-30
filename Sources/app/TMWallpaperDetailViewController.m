@@ -1,17 +1,217 @@
 #import "TMWallpaperDetailViewController.h"
 #import "TMCommunityViewController.h"
 #import "TMClient.h"
-#import <WebKit/WebKit.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 
-@interface TMWallpaperDetailViewController () <WKNavigationDelegate>
+static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
+    CFDictionaryRef propsRef = CGImageSourceCopyPropertiesAtIndex(source, index, NULL);
+    if (!propsRef) return 0.1;
+    NSDictionary *props = CFBridgingRelease(propsRef);
+    NSDictionary *gif = props[(NSString *)kCGImagePropertyGIFDictionary];
+    NSNumber *delay = gif[(NSString *)kCGImagePropertyGIFUnclampedDelayTime];
+    if (![delay isKindOfClass:NSNumber.class] || delay.doubleValue <= 0.001) {
+        delay = gif[(NSString *)kCGImagePropertyGIFDelayTime];
+    }
+    double value = [delay isKindOfClass:NSNumber.class] ? delay.doubleValue : 0.1;
+    if (value < 0.02) value = 0.02;
+    if (value > 1.0) value = 1.0;
+    return value;
+}
+
+@class TMGIFAnimator;
+
+@interface TMGIFDisplayProxy : NSObject
+@property (nonatomic, weak, nullable) TMGIFAnimator *target;
+- (void)tick:(CADisplayLink *)link;
+@end
+
+/// Plays every frame of a GIF at its native timing using a display link.
+/// Frames are decoded lazily on a serial queue and kept in a small NSCache
+/// window, so long wallpapers (300+ frames) never sit decoded in memory at once.
+@interface TMGIFAnimator : NSObject
+@property (nonatomic, copy, nullable) void (^frameHandler)(UIImage *image);
+@property (nonatomic, readonly) NSUInteger frameCount;
+- (nullable instancetype)initWithData:(NSData *)data maxPixel:(CGFloat)maxPixel;
+- (void)start;
+- (void)stop;
+- (void)tick:(CADisplayLink *)link;
+@end
+
+@interface TMGIFAnimator ()
+@property (nonatomic, assign) CGImageSourceRef source;
+@property (nonatomic, copy) NSArray<NSNumber *> *cumulative;
+@property (nonatomic, assign) NSTimeInterval totalDuration;
+@property (nonatomic, assign) CGFloat maxPixel;
+@property (nonatomic, strong) NSCache<NSNumber *, UIImage *> *frames;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *queued;
+@property (nonatomic, strong) dispatch_queue_t decodeQueue;
+@property (nonatomic, strong, nullable) CADisplayLink *link;
+@property (nonatomic, strong, nullable) TMGIFDisplayProxy *proxy;
+@property (nonatomic, assign) CFTimeInterval startTime;
+@property (nonatomic, assign) NSInteger lastShownIndex;
+@property (atomic, assign) BOOL running;
+@property (atomic, assign) BOOL cancelled;
+@property (nonatomic, assign) BOOL hasShownFrame;
+@end
+
+@implementation TMGIFDisplayProxy
+- (void)tick:(CADisplayLink *)link {
+    [self.target tick:link];
+}
+@end
+
+@implementation TMGIFAnimator
+
+- (nullable instancetype)initWithData:(NSData *)data maxPixel:(CGFloat)maxPixel {
+    if (data.length == 0) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    size_t count = CGImageSourceGetCount(source);
+    if (count <= 1) {
+        CFRelease(source);
+        return nil;
+    }
+    NSMutableArray<NSNumber *> *cumulative = [NSMutableArray arrayWithCapacity:count];
+    double total = 0;
+    for (size_t i = 0; i < count; i++) {
+        total += TMGIFDelayAtIndex(source, i);
+        [cumulative addObject:@(total)];
+    }
+    self = [super init];
+    if (!self) {
+        CFRelease(source);
+        return nil;
+    }
+    _source = source;
+    _cumulative = cumulative;
+    _totalDuration = total > 0.02 ? total : 0.1 * (double)count;
+    _maxPixel = maxPixel;
+    _frames = [[NSCache alloc] init];
+    _frames.totalCostLimit = 24 * 1024 * 1024;
+    _frames.countLimit = 28;
+    _queued = [NSMutableSet set];
+    _decodeQueue = dispatch_queue_create("com.killywilly.tendies.gifdecode", DISPATCH_QUEUE_SERIAL);
+    _lastShownIndex = -1;
+    return self;
+}
+
+- (void)dealloc {
+    [_link invalidate];
+    if (_source) CFRelease(_source);
+}
+
+- (NSUInteger)frameCount {
+    return self.cumulative.count;
+}
+
+- (nullable UIImage *)decodeFrameAtIndex:(NSUInteger)index {
+    if (index >= self.cumulative.count || self.cancelled) return nil;
+    NSDictionary *opts = @{
+        (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (id)kCGImageSourceThumbnailMaxPixelSize: @(self.maxPixel),
+        (id)kCGImageSourceCreateThumbnailWithTransform: @YES
+    };
+    CGImageRef cg = CGImageSourceCreateThumbnailAtIndex(self.source, index, (__bridge CFDictionaryRef)opts);
+    if (!cg) cg = CGImageSourceCreateImageAtIndex(self.source, index, NULL);
+    if (!cg) return nil;
+    UIImage *image = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return image;
+}
+
+- (void)prefetchFrom:(NSUInteger)start count:(NSUInteger)count {
+    NSUInteger total = self.cumulative.count;
+    if (total == 0 || self.cancelled) return;
+    NSMutableArray<NSNumber *> *indices = [NSMutableArray arrayWithCapacity:count];
+    @synchronized (self.queued) {
+        for (NSUInteger k = 0; k < count; k++) {
+            NSNumber *key = @((start + k) % total);
+            if ([self.frames objectForKey:key] || [self.queued containsObject:key]) continue;
+            [self.queued addObject:key];
+            [indices addObject:key];
+        }
+    }
+    if (indices.count == 0) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.decodeQueue, ^{
+        TMGIFAnimator *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        for (NSNumber *key in indices) {
+            if (strongSelf.cancelled) break;
+            @autoreleasepool {
+                UIImage *image = [strongSelf decodeFrameAtIndex:key.unsignedIntegerValue];
+                if (image) {
+                    NSUInteger cost = (NSUInteger)(image.size.width * image.scale * image.size.height * image.scale * 4.0);
+                    [strongSelf.frames setObject:image forKey:key cost:cost];
+                }
+            }
+            @synchronized (strongSelf.queued) {
+                [strongSelf.queued removeObject:key];
+            }
+        }
+    });
+}
+
+- (void)start {
+    if (self.running) return;
+    self.cancelled = NO;
+    self.running = YES;
+    self.startTime = CACurrentMediaTime();
+    self.lastShownIndex = -1;
+    self.hasShownFrame = NO;
+    self.proxy = [[TMGIFDisplayProxy alloc] init];
+    self.proxy.target = self;
+    self.link = [CADisplayLink displayLinkWithTarget:self.proxy selector:@selector(tick:)];
+    self.link.preferredFramesPerSecond = 60;
+    [self.link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    [self prefetchFrom:0 count:8];
+}
+
+- (void)stop {
+    self.running = NO;
+    self.cancelled = YES;
+    [self.link invalidate];
+    self.link = nil;
+    self.proxy = nil;
+}
+
+- (void)tick:(CADisplayLink *)link {
+    if (!self.running) return;
+    NSUInteger total = self.cumulative.count;
+    if (total == 0) return;
+    NSTimeInterval elapsed = CACurrentMediaTime() - self.startTime;
+    double t = fmod(elapsed, self.totalDuration);
+    NSUInteger idx = total - 1;
+    for (NSUInteger i = 0; i < total; i++) {
+        if (t < self.cumulative[i].doubleValue) {
+            idx = i;
+            break;
+        }
+    }
+    UIImage *image = [self.frames objectForKey:@(idx)];
+    if (image) {
+        if (!self.hasShownFrame || (NSInteger)idx != self.lastShownIndex) {
+            self.hasShownFrame = YES;
+            self.lastShownIndex = (NSInteger)idx;
+            if (self.frameHandler) self.frameHandler(image);
+        }
+        [self prefetchFrom:(idx + 1) % total count:8];
+    } else {
+        [self prefetchFrom:idx count:8];
+    }
+}
+
+@end
+
+@interface TMWallpaperDetailViewController () <UIScrollViewDelegate>
 @property (nonatomic, strong) TMCommunityWallpaper *wallpaper;
 @property (nonatomic, strong) TMCommunityCatalog *catalog;
 @property (nonatomic, strong) TMClient *client;
 
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIView *previewContainer;
-@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) UIImageView *frameView;
 @property (nonatomic, strong) UIActivityIndicatorView *previewSpinner;
 @property (nonatomic, strong) UILabel *previewStatusLabel;
 @property (nonatomic, strong) UILabel *nameLabel;
@@ -21,10 +221,10 @@
 @property (nonatomic, strong) UIButton *installButton;
 @property (nonatomic, strong) UIActivityIndicatorView *installSpinner;
 @property (nonatomic, strong, nullable) NSURLSessionDataTask *previewDataTask;
-@property (nonatomic, copy, nullable) NSString *previewDirectory;
+@property (nonatomic, strong, nullable) TMGIFAnimator *animator;
+@property (nonatomic, assign) BOOL previewRevealed;
 @property (nonatomic, assign) BOOL installing;
 @property (nonatomic, assign) BOOL installed;
-@property (nonatomic, assign) BOOL previewSettled;
 @end
 
 @implementation TMWallpaperDetailViewController
@@ -41,10 +241,7 @@
 
 - (void)dealloc {
     [_previewDataTask cancel];
-    _webView.navigationDelegate = nil;
-    if (_previewDirectory.length > 0) {
-        [[NSFileManager defaultManager] removeItemAtPath:_previewDirectory error:nil];
-    }
+    [_animator stop];
 }
 
 - (void)viewDidLoad {
@@ -66,20 +263,11 @@
     self.previewContainer.layer.borderWidth = 0.5;
     self.previewContainer.layer.borderColor = UIColor.separatorColor.CGColor;
 
-    WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
-    config.allowsInlineMediaPlayback = YES;
-    self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
-    self.webView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.webView.navigationDelegate = self;
-    self.webView.opaque = NO;
-    self.webView.backgroundColor = UIColor.clearColor;
-    self.webView.scrollView.backgroundColor = UIColor.clearColor;
-    self.webView.scrollView.scrollEnabled = NO;
-    self.webView.scrollView.bounces = NO;
-    self.webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    self.webView.userInteractionEnabled = NO;
-    self.webView.alpha = 0;
-    [self.previewContainer addSubview:self.webView];
+    self.frameView = [[UIImageView alloc] init];
+    self.frameView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.frameView.contentMode = UIViewContentModeScaleAspectFit;
+    self.frameView.backgroundColor = UIColor.clearColor;
+    [self.previewContainer addSubview:self.frameView];
 
     self.previewSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     self.previewSpinner.translatesAutoresizingMaskIntoConstraints = NO;
@@ -166,10 +354,10 @@
         previewWidth,
         [self.previewContainer.heightAnchor constraintEqualToAnchor:self.previewContainer.widthAnchor multiplier:19.5 / 9.0],
 
-        [self.webView.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor],
-        [self.webView.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor],
-        [self.webView.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor],
-        [self.webView.bottomAnchor constraintEqualToAnchor:self.previewContainer.bottomAnchor],
+        [self.frameView.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor],
+        [self.frameView.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor],
+        [self.frameView.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor],
+        [self.frameView.bottomAnchor constraintEqualToAnchor:self.previewContainer.bottomAnchor],
 
         [self.previewSpinner.centerXAnchor constraintEqualToAnchor:self.previewContainer.centerXAnchor],
         [self.previewSpinner.centerYAnchor constraintEqualToAnchor:self.previewContainer.centerYAnchor],
@@ -198,15 +386,6 @@
 
 #pragma mark - Preview
 
-static size_t TMGIFImageCount(NSData *data) {
-    if (data.length == 0) return 0;
-    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
-    if (!source) return 0;
-    size_t count = CGImageSourceGetCount(source);
-    CFRelease(source);
-    return count;
-}
-
 - (void)loadPreview {
     NSURL *url = self.wallpaper.previewURL;
     if (!url) {
@@ -231,47 +410,30 @@ static size_t TMGIFImageCount(NSData *data) {
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
-                    BOOL animated = TMGIFImageCount(data) > 1;
-                    NSString *dirPath = nil;
-                    NSURL *htmlURL = nil;
-                    if (animated) {
-                        dirPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                                   [NSString stringWithFormat:@"tendies-preview-%@", NSUUID.UUID.UUIDString]];
-                        NSFileManager *fm = NSFileManager.defaultManager;
-                        NSError *dirError = nil;
-                        if ([fm createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:&dirError]) {
-                            NSString *gifPath = [dirPath stringByAppendingPathComponent:@"preview.gif"];
-                            NSString *htmlPath = [dirPath stringByAppendingPathComponent:@"index.html"];
-                            NSString *html =
-                                @"<!doctype html><html><head><meta charset='utf-8'>"
-                                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                                 "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden}"
-                                 "body{display:flex;align-items:center;justify-content:center}"
-                                 "img{max-width:100%;max-height:100%;width:auto;height:auto;display:block}</style>"
-                                 "</head><body><img src='preview.gif'></body></html>";
-                            if ([data writeToFile:gifPath options:NSDataWritingAtomic error:nil] &&
-                                [html writeToFile:htmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
-                                htmlURL = [NSURL fileURLWithPath:htmlPath];
-                            }
-                        }
-                        if (!htmlURL) {
-                            [fm removeItemAtPath:dirPath error:nil];
-                            dirPath = nil;
-                        }
-                    }
+                    TMGIFAnimator *animator = [[TMGIFAnimator alloc] initWithData:data maxPixel:360.0];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         TMWallpaperDetailViewController *strongSelf = weakSelf;
                         if (!strongSelf) {
-                            if (dirPath.length > 0) [[NSFileManager defaultManager] removeItemAtPath:dirPath error:nil];
+                            [animator stop];
                             return;
                         }
-                        if (!htmlURL) {
+                        if (!animator) {
                             [strongSelf showPreviewUnavailable:@"No animated preview available."];
                             return;
                         }
-                        strongSelf.previewDirectory = dirPath;
-                        NSURL *base = [NSURL fileURLWithPath:dirPath isDirectory:YES];
-                        [strongSelf.webView loadFileURL:htmlURL allowingReadAccessToURL:base];
+                        strongSelf.animator = animator;
+                        __weak typeof(strongSelf) weakVC = strongSelf;
+                        animator.frameHandler = ^(UIImage *image) {
+                            TMWallpaperDetailViewController *vc = weakVC;
+                            if (!vc) return;
+                            vc.frameView.image = image;
+                            if (!vc.previewRevealed) {
+                                vc.previewRevealed = YES;
+                                [vc.previewSpinner stopAnimating];
+                                vc.previewStatusLabel.hidden = YES;
+                            }
+                        };
+                        [animator start];
                     });
                 }
             });
@@ -282,44 +444,9 @@ static size_t TMGIFImageCount(NSData *data) {
 
 - (void)showPreviewUnavailable:(NSString *)message {
     [self.previewSpinner stopAnimating];
-    self.webView.alpha = 0;
+    self.frameView.image = nil;
     self.previewStatusLabel.text = message;
     self.previewStatusLabel.hidden = NO;
-}
-
-- (void)revealPreviewIfReady {
-    __weak typeof(self) weakSelf = self;
-    [self.webView evaluateJavaScript:@"(function(){var i=document.images[0];return !!(i&&i.complete&&i.naturalWidth>0);})()"
-                  completionHandler:^(id result, NSError *error) {
-        TMWallpaperDetailViewController *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.previewSettled) return;
-        strongSelf.previewSettled = YES;
-        if ([result boolValue]) {
-            [strongSelf.previewSpinner stopAnimating];
-            strongSelf.previewStatusLabel.hidden = YES;
-            strongSelf.webView.alpha = 1;
-        } else {
-            [strongSelf showPreviewUnavailable:@"No animated preview available."];
-        }
-    }];
-}
-
-#pragma mark - WKNavigationDelegate
-
-- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    [self revealPreviewIfReady];
-}
-
-- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (self.previewSettled) return;
-    self.previewSettled = YES;
-    [self showPreviewUnavailable:@"Couldn't play the animated preview."];
-}
-
-- (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
-    if (self.previewSettled) return;
-    self.previewSettled = YES;
-    [self showPreviewUnavailable:@"Couldn't play the animated preview."];
 }
 
 #pragma mark - Daemon state
