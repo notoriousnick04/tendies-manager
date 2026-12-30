@@ -5,7 +5,7 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.0.0";
+NSString *const TMDaemonVersion = @"1.0.1";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -127,11 +127,20 @@ static NSString *TMExtractErrorMessage(NSError *error) {
 
 - (NSString *)posterBoardContainer:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSArray<NSString *> *containers = [fm contentsOfDirectoryAtPath:kContainersDir error:nil];
+    NSError *listErr = nil;
+    NSArray<NSString *> *containers = [fm contentsOfDirectoryAtPath:kContainersDir error:&listErr];
     if (containers.count == 0) {
-        if (error) *error = TMError(2001, @"No app containers found. Is this a jailbroken iOS device?");
+        NSLog(@"[tendiesd] container scan at %@ failed: count=%lu err=%@ uid=%d",
+              kContainersDir, (unsigned long)containers.count, listErr, getuid());
+        if (listErr) {
+            if (error) *error = TMError(2001, @"Could not list app containers at %@: %@ (uid %d).", kContainersDir, listErr.localizedDescription, getuid());
+        } else {
+            if (error) *error = TMError(2001, @"No app containers found at %@ (uid %d).", kContainersDir, getuid());
+        }
         return nil;
     }
+
+    // Pass 1: match PosterBoard's container metadata identifier.
     for (NSString *name in containers) {
         NSString *container = [kContainersDir stringByAppendingPathComponent:name];
         NSString *metaPath = [container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
@@ -141,6 +150,19 @@ static NSString *TMExtractErrorMessage(NSError *error) {
             return container;
         }
     }
+
+    // Pass 2: metadata unreadable (privacy restrictions, odd container layout).
+    // PosterBoard is the sole owner of PRBPosterExtensionDataStore.
+    NSString *storeRel = @"Library/Application Support/PRBPosterExtensionDataStore";
+    for (NSString *name in containers) {
+        NSString *container = [kContainersDir stringByAppendingPathComponent:name];
+        if (TMIsDirectory([container stringByAppendingPathComponent:storeRel])) {
+            NSLog(@"[tendiesd] PosterBoard container matched by datastore fallback: %@", name);
+            return container;
+        }
+    }
+
+    NSLog(@"[tendiesd] scanned %lu containers, no PosterBoard match", (unsigned long)containers.count);
     if (error) *error = TMError(2002, @"PosterBoard's data container could not be found.");
     return nil;
 }
