@@ -1,0 +1,147 @@
+#import "TMCommunityCatalog.h"
+
+static NSString *const kCatalogURLString =
+    @"https://raw.githubusercontent.com/CAPlayground/wallpapers/refs/heads/main/wallpapers.json";
+static const unsigned long long kMaxWallpaperBytes = 1024ULL * 1024ULL * 1024ULL;
+
+static NSError *TMCatalogError(NSInteger code, NSString *message) {
+    return [NSError errorWithDomain:@"TendiesCommunityErrorDomain"
+                               code:code
+                           userInfo:@{ NSLocalizedDescriptionKey: message }];
+}
+
+@implementation TMCommunityWallpaper
+@end
+
+@implementation TMCommunityCatalog
+
++ (instancetype)sharedCatalog {
+    static TMCommunityCatalog *catalog = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ catalog = [[self alloc] init]; });
+    return catalog;
+}
+
+static NSURL *TMResolveRelativeURL(NSString *baseString, id relative) {
+    if (![relative isKindOfClass:NSString.class] || ((NSString *)relative).length == 0) return nil;
+    NSString *rel = relative;
+    if ([rel hasPrefix:@"/"] || [rel containsString:@".."] || [rel rangeOfString:@"://"].location != NSNotFound) {
+        return nil;
+    }
+    NSURL *base = [NSURL URLWithString:baseString];
+    if (![base.scheme isEqualToString:@"https"]) return nil;
+    if (![baseString hasSuffix:@"/"]) base = [base URLByAppendingPathComponent:@""];
+    NSURL *resolved = [NSURL URLWithString:rel relativeToURL:base].absoluteURL;
+    if (![resolved.scheme isEqualToString:@"https"]) return nil;
+    return resolved;
+}
+
+- (void)fetchWithCompletion:(void (^)(NSArray<TMCommunityWallpaper *> *_Nullable, NSError *_Nullable))completion {
+    NSURL *url = [NSURL URLWithString:kCatalogURLString];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:30];
+    request.HTTPMethod = @"GET";
+    NSURLSessionDataTask *task =
+        [NSURLSession.sharedSession dataTaskWithRequest:request
+                                      completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(nil, TMCatalogError(1, [@"Could not reach the wallpaper catalog: " stringByAppendingString:error.localizedDescription]));
+                });
+                return;
+            }
+            NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            if (status != 200 || data.length == 0) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(nil, TMCatalogError(2, [NSString stringWithFormat:@"The wallpaper catalog returned HTTP %ld.", (long)status]));
+                });
+                return;
+            }
+            NSError *jsonError = nil;
+            id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            if (![root isKindOfClass:NSDictionary.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(nil, TMCatalogError(3, @"The wallpaper catalog is not valid JSON."));
+                });
+                return;
+            }
+            NSString *baseString = root[@"base_url"];
+            NSArray *rawItems = root[@"wallpapers"];
+            if (![baseString isKindOfClass:NSString.class] || ![rawItems isKindOfClass:NSArray.class]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(nil, TMCatalogError(3, @"The wallpaper catalog is missing expected fields."));
+                });
+                return;
+            }
+
+            NSMutableArray<TMCommunityWallpaper *> *items = [NSMutableArray array];
+            for (id entry in rawItems) {
+                if (![entry isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *dict = entry;
+                NSURL *fileURL = TMResolveRelativeURL(baseString, dict[@"file"]);
+                NSURL *previewURL = TMResolveRelativeURL(baseString, dict[@"preview"]);
+                NSString *name = [dict[@"name"] isKindOfClass:NSString.class] ? dict[@"name"] : @"Wallpaper";
+                if (!fileURL) continue;
+                TMCommunityWallpaper *item = [[TMCommunityWallpaper alloc] init];
+                item.wallpaperID = [dict[@"id"] isKindOfClass:NSNumber.class] ? [dict[@"id"] stringValue]
+                    : ([dict[@"id"] isKindOfClass:NSString.class] ? dict[@"id"] : name);
+                item.name = name;
+                item.creator = [dict[@"creator"] isKindOfClass:NSString.class] ? dict[@"creator"] : @"unknown";
+                item.summary = [dict[@"description"] isKindOfClass:NSString.class] ? dict[@"description"] : @"";
+                item.source = [dict[@"from"] isKindOfClass:NSString.class] ? dict[@"from"] : @"";
+                item.date = [dict[@"date"] isKindOfClass:NSNumber.class] ? [dict[@"date"] doubleValue] / 1000.0 : 0;
+                item.fileURL = fileURL;
+                item.previewURL = previewURL;
+                [items addObject:item];
+            }
+            [items sortUsingComparator:^NSComparisonResult(TMCommunityWallpaper *a, TMCommunityWallpaper *b) {
+                if (a.date == b.date) return [a.name localizedCaseInsensitiveCompare:b.name];
+                return a.date > b.date ? NSOrderedAscending : NSOrderedDescending;
+            }];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(items, nil); });
+        }];
+    [task resume];
+}
+
+- (void)downloadWallpaper:(TMCommunityWallpaper *)wallpaper
+                       to:(NSURL *)destinationURL
+               completion:(void (^)(NSError *_Nullable))completion {
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+    config.timeoutIntervalForRequest = 30;
+    config.timeoutIntervalForResource = 300;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSURLSessionDownloadTask *task =
+        [session downloadTaskWithURL:wallpaper.fileURL
+                   completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+            NSError *resultError = nil;
+            if (error) {
+                resultError = TMCatalogError(10, [@"Download failed: " stringByAppendingString:error.localizedDescription]);
+            } else if ([response isKindOfClass:NSHTTPURLResponse.class] &&
+                       ((NSHTTPURLResponse *)response).statusCode != 200) {
+                resultError = TMCatalogError(11, [NSString stringWithFormat:@"Download returned HTTP %ld.", (long)((NSHTTPURLResponse *)response).statusCode]);
+            } else if (!location) {
+                resultError = TMCatalogError(12, @"Download finished without a file.");
+            } else {
+                NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:location.path error:nil];
+                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+                if (size == 0) {
+                    resultError = TMCatalogError(13, @"The downloaded wallpaper file is empty.");
+                } else if (size > kMaxWallpaperBytes) {
+                    resultError = TMCatalogError(14, @"The downloaded wallpaper exceeds the 1 GB limit.");
+                } else {
+                    NSFileManager *fm = NSFileManager.defaultManager;
+                    [fm removeItemAtURL:destinationURL error:nil];
+                    NSError *moveError = nil;
+                    if (![fm moveItemAtURL:location toURL:destinationURL error:&moveError]) {
+                        resultError = TMCatalogError(15, [@"Could not store the download: " stringByAppendingString:moveError.localizedDescription ?: @"unknown error"]);
+                    }
+                }
+            }
+            [session finishTasksAndInvalidate];
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(resultError); });
+        }];
+    [task resume];
+}
+
+@end
