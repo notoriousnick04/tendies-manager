@@ -9,14 +9,14 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.11";
+NSString *const TMDaemonVersion = @"1.4.12";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 9;
+static const NSInteger kCurrentManifestSchema = 10;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -162,6 +162,50 @@ static NSString *TMDescribePlistValue(id value) {
     if (!value) return @"nil";
     if ([value isKindOfClass:NSString.class]) return value;
     if ([value isKindOfClass:NSNumber.class]) return [(NSNumber *)value stringValue];
+    return [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
+}
+
+/// Compact bounded plist description for diagnostic snapshots. Never walks
+/// more than depth 3, 12 dictionary keys or 8 array items.
+static NSString *TMSummarizePlistValue(id value, NSUInteger depth) {
+    if (!value || [value isKindOfClass:NSNull.class]) return @"nil";
+    if ([value isKindOfClass:NSString.class]) {
+        NSString *s = (NSString *)value;
+        NSString *flat = [s stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+        if (flat.length > 160) flat = [[flat substringToIndex:160] stringByAppendingString:@"…"];
+        return [NSString stringWithFormat:@"\"%@\"", flat];
+    }
+    if ([value isKindOfClass:NSNumber.class]) return [(NSNumber *)value stringValue];
+    if ([value isKindOfClass:NSDate.class]) {
+        return [NSString stringWithFormat:@"date(%@)", value];
+    }
+    if ([value isKindOfClass:NSData.class]) {
+        return [NSString stringWithFormat:@"data(%lu)", (unsigned long)[(NSData *)value length]];
+    }
+    if (depth >= 3) return [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
+    if ([value isKindOfClass:NSArray.class]) {
+        NSArray *arr = value;
+        NSMutableArray<NSString *> *parts = [NSMutableArray array];
+        NSUInteger n = MIN(arr.count, (NSUInteger)8);
+        for (NSUInteger i = 0; i < n; i++) {
+            [parts addObject:TMSummarizePlistValue(arr[i], depth + 1)];
+        }
+        if (arr.count > n) [parts addObject:[NSString stringWithFormat:@"…+%lu", (unsigned long)(arr.count - n)]];
+        return [NSString stringWithFormat:@"[%@]", [parts componentsJoinedByString:@", "]];
+    }
+    if ([value isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = value;
+        NSArray<NSString *> *keys = [[dict allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *parts = [NSMutableArray array];
+        NSUInteger n = MIN(keys.count, (NSUInteger)12);
+        for (NSUInteger i = 0; i < n; i++) {
+            id k = keys[i];
+            if (![k isKindOfClass:NSString.class]) continue;
+            [parts addObject:[NSString stringWithFormat:@"%@=%@", k, TMSummarizePlistValue(dict[k], depth + 1)]];
+        }
+        if (keys.count > n) [parts addObject:[NSString stringWithFormat:@"…+%lu", (unsigned long)(keys.count - n)]];
+        return [NSString stringWithFormat:@"{%@}", [parts componentsJoinedByString:@", "]];
+    }
     return [NSString stringWithFormat:@"<%@>", NSStringFromClass([value class])];
 }
 
@@ -633,46 +677,130 @@ static BOOL TMIsValidGalleryOptionsData(NSData *data) {
            [dict[@"$top"] isKindOfClass:NSDictionary.class];
 }
 
+/// Returns the ATXPosterDescriptorGalleryOptions dictionary inside a decoded
+/// NSKeyedArchiver galleryOptions plist, or nil when the shape is not that.
+static NSDictionary *TMGalleryOptionsDictionaryFromArchive(id archive) {
+    if (![archive isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *dict = archive;
+    if (![dict[@"$archiver"] isEqual:@"NSKeyedArchiver"]) return nil;
+    NSArray *objects = [dict[@"$objects"] isKindOfClass:NSArray.class] ? dict[@"$objects"] : nil;
+    NSDictionary *top = [dict[@"$top"] isKindOfClass:NSDictionary.class] ? dict[@"$top"] : nil;
+    id root = top[@"root"];
+    if (!root) {
+        id first = objects.count > 1 ? objects[1] : nil;
+        if (![first isKindOfClass:NSDictionary.class]) return nil;
+        return first;
+    }
+    if (![root isKindOfClass:NSDictionary.class] || ![root[@"CF$UID"] isKindOfClass:NSNumber.class]) return nil;
+    NSUInteger uid = [root[@"CF$UID"] unsignedIntegerValue];
+    if (uid >= objects.count) return nil;
+    id opts = objects[uid];
+    if (![opts isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *optsDict = opts;
+    return [optsDict[@"$class"] isKindOfClass:NSDictionary.class] ? optsDict : nil;
+}
+
+/// A usable galleryOptions archive carries a real display name object, not
+/// ATX's `$null` placeholder. The 1.4.11 scanner could pick EmojiPoster's
+/// 760-byte archive whose display key is UID 0; Collections rejected it.
+static BOOL TMIsCompleteGalleryOptionsData(NSData *data) {
+    if (!data.length || data.length > 256 * 1024) return NO;
+    id archive = [NSPropertyListSerialization propertyListWithData:data
+                                                            options:NSPropertyListImmutable
+                                                             format:NULL
+                                                              error:nil];
+    NSDictionary *opts = TMGalleryOptionsDictionaryFromArchive(archive);
+    if (!opts) return NO;
+    NSArray *objects = archive[@"$objects"];
+    id displayKey = opts[@"displayNameLocalizationKey"];
+    if (![displayKey isKindOfClass:NSDictionary.class] || ![displayKey[@"CF$UID"] isKindOfClass:NSNumber.class]) return NO;
+    NSUInteger uid = [displayKey[@"CF$UID"] unsignedIntegerValue];
+    if (uid == 0 || uid >= objects.count) return NO;
+    id name = objects[uid];
+    return [name isKindOfClass:NSString.class] && [(NSString *)name length] > 0;
+}
+
+/// Clones a stock galleryOptions archive and points its display-name key at
+/// the managed pack's display name. Stock Collections archives carry the stock
+/// wallpaper name at that UID; leaving it would label the installed wallpaper
+/// with a stock title.
+static NSData *TMGalleryOptionsDataWithDisplayName(NSData *template, NSString *displayName) {
+    if (!template.length) return nil;
+    id archiveObj = [NSPropertyListSerialization propertyListWithData:template
+                                                               options:NSPropertyListImmutable
+                                                                format:NULL
+                                                                 error:nil];
+    if (![archiveObj isKindOfClass:NSDictionary.class]) return nil;
+    NSString *name = displayName.length ? displayName : @"Wallpaper";
+    NSDictionary *archive = archiveObj;
+    NSMutableArray *objects = [archive[@"$objects"] isKindOfClass:NSArray.class]
+        ? [archive[@"$objects"] mutableCopy] : nil;
+    if (!objects || objects.count < 2) return nil;
+    id optsObj = objects[1];
+    if (![optsObj isKindOfClass:NSDictionary.class]) return nil;
+    NSMutableDictionary *opts = [optsObj mutableCopy];
+    id displayKey = opts[@"displayNameLocalizationKey"];
+    if (![displayKey isKindOfClass:NSDictionary.class] || ![displayKey[@"CF$UID"] isKindOfClass:NSNumber.class]) {
+        if (objects.count < 4) return nil;
+        opts[@"displayNameLocalizationKey"] = @{ @"CF$UID": @2 };
+        objects[2] = name;
+    } else {
+        NSUInteger uid = [displayKey[@"CF$UID"] unsignedIntegerValue];
+        if (uid == 0) {
+            if (objects.count < 4) return nil;
+            opts[@"displayNameLocalizationKey"] = @{ @"CF$UID": @2 };
+            objects[2] = name;
+        } else if (uid < objects.count) {
+            objects[uid] = name;
+        } else {
+            return nil;
+        }
+    }
+    objects[1] = opts;
+    NSMutableDictionary *out = [archive mutableCopy];
+    out[@"$objects"] = objects;
+    return [NSPropertyListSerialization dataWithPropertyList:out
+                                                      format:NSPropertyListXMLFormat_v1_0
+                                                     options:0
+                                                       error:nil];
+}
+
 /// Embedded fallback when no stock Collections descriptor on the device
-/// carries a galleryOptions archive. Serialized as XML NSKeyedArchiver with
-/// null localization keys.
-static NSData *TMDefaultGalleryOptionsData(void) {
-    static NSData *data = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSDictionary *options = @{
-            @"$class": @{ @"CF$UID": @2 },
-            @"allowsSystemSuggestedComplications": @NO,
-            @"allowsSystemSuggestedComplicationsInLandscape": @YES,
-            @"descriptiveTextLocalizationKey": @{ @"CF$UID": @0 },
-            @"displayNameLocalizationKey": @{ @"CF$UID": @0 },
-            @"featuredConfidenceLevel": @1,
-            @"focus": @0,
-            @"hero": @NO,
-            @"inlineComplication": @{ @"CF$UID": @0 },
-            @"modularComplications": @{ @"CF$UID": @0 },
-            @"modularLandscapeComplications": @{ @"CF$UID": @0 },
-            @"onlyEligibleForMadeForFocusSection": @NO,
-            @"photoSubtype": @0,
-            @"shouldShowAsShuffleStack": @NO,
-            @"spokenNameLocalizationKey": @{ @"CF$UID": @0 }
-        };
-        NSDictionary *klass = @{
-            @"$classes": @[ @"ATXPosterDescriptorGalleryOptions", @"NSObject" ],
-            @"$classname": @"ATXPosterDescriptorGalleryOptions"
-        };
-        NSDictionary *archive = @{
-            @"$archiver": @"NSKeyedArchiver",
-            @"$objects": @[ @"$null", options, klass ],
-            @"$top": @{ @"root": @{ @"CF$UID": @1 } },
-            @"$version": @100000
-        };
-        data = [NSPropertyListSerialization dataWithPropertyList:archive
-                                                          format:NSPropertyListXMLFormat_v1_0
-                                                         options:0
-                                                           error:nil];
-    });
-    return data;
+/// carries a complete galleryOptions archive. Serialized as XML
+/// NSKeyedArchiver with the managed wallpaper's display name and null
+/// descriptive/spoken keys.
+static NSData *TMDefaultGalleryOptionsData(NSString *displayName) {
+    NSDictionary *options = @{
+        @"$class": @{ @"CF$UID": @3 },
+        @"allowsSystemSuggestedComplications": @NO,
+        @"allowsSystemSuggestedComplicationsInLandscape": @YES,
+        @"descriptiveTextLocalizationKey": @{ @"CF$UID": @0 },
+        @"displayNameLocalizationKey": @{ @"CF$UID": @2 },
+        @"featuredConfidenceLevel": @1,
+        @"focus": @0,
+        @"hero": @NO,
+        @"inlineComplication": @{ @"CF$UID": @0 },
+        @"modularComplications": @{ @"CF$UID": @0 },
+        @"modularLandscapeComplications": @{ @"CF$UID": @0 },
+        @"onlyEligibleForMadeForFocusSection": @NO,
+        @"photoSubtype": @0,
+        @"shouldShowAsShuffleStack": @NO,
+        @"spokenNameLocalizationKey": @{ @"CF$UID": @0 }
+    };
+    NSDictionary *klass = @{
+        @"$classes": @[ @"ATXPosterDescriptorGalleryOptions", @"NSObject" ],
+        @"$classname": @"ATXPosterDescriptorGalleryOptions"
+    };
+    NSDictionary *archive = @{
+        @"$archiver": @"NSKeyedArchiver",
+        @"$objects": @[ @"$null", options, displayName.length ? displayName : @"Wallpaper", klass ],
+        @"$top": @{ @"root": @{ @"CF$UID": @1 } },
+        @"$version": @100000
+    };
+    return [NSPropertyListSerialization dataWithPropertyList:archive
+                                                      format:NSPropertyListXMLFormat_v1_0
+                                                     options:0
+                                                       error:nil];
 }
 
 @implementation TMStore
@@ -1350,40 +1478,65 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     return YES;
 }
 
-/// Reads a valid galleryOptions archive from another descriptor (preferring
-/// stock Collections entries) so copied descriptors get the exact archive the
-/// current iOS build expects.
-- (NSData *)galleryOptionsTemplateDataAvoidingFolder:(NSString *)avoidFolder
-                                      extensionsRoot:(NSString *)extRoot {
-    if (!TMIsDirectory(extRoot)) return nil;
+/// Builds the standardized path set for every managed descriptor entry so the
+/// stock-template scan never copies a galleryOptions archive from another
+/// managed install (including one written by 1.4.11 from the wrong provider).
+- (NSSet<NSString *> *)managedDescriptorPathsFromRecords:(NSArray *)records
+                                          extensionsRoot:(NSString *)extRoot {
+    NSMutableSet<NSString *> *paths = [NSMutableSet set];
+    for (id recObj in records) {
+        if (![recObj isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *record = recObj;
+        NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+        for (id entryObj in entries) {
+            if (![entryObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *entry = entryObj;
+            NSString *ext = entry[@"extension"];
+            NSString *folder = entry[@"folder"];
+            if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+            if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+            NSString *path = [[[extRoot stringByAppendingPathComponent:ext]
+                               stringByAppendingPathComponent:@"descriptors"]
+                              stringByAppendingPathComponent:folder];
+            [paths addObject:path.stringByStandardizingPath];
+        }
+    }
+    return paths;
+}
+
+/// Reads a complete galleryOptions archive from a stock descriptor in the
+/// Collections extension only. The old scan walked every provider and grabbed
+/// the first valid archive alphabetically — on iOS 18 that was EmojiPoster's
+/// 760-byte `$null`-name archive, which Collections does not display.
+- (NSData *)galleryOptionsTemplateDataInExtension:(NSString *)targetExt
+                                        skipPaths:(NSSet<NSString *> *)skipPaths
+                                   extensionsRoot:(NSString *)extRoot
+                                 templateFolder:(NSString **)templateFolder {
+    if (!TMIsDirectory(extRoot) || !TMIsSafeExtension(targetExt)) return nil;
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *avoidPath = avoidFolder.stringByStandardizingPath;
-    NSArray<NSString *> *exts = [[fm contentsOfDirectoryAtPath:extRoot error:nil]
-                                 sortedArrayUsingSelector:@selector(compare:)] ?: @[];
-    NSUInteger extSeen = 0;
-    for (NSString *ext in exts) {
-        if (++extSeen > 64 || !TMIsSafeExtension(ext)) continue;
-        NSString *descDir = [[extRoot stringByAppendingPathComponent:ext]
-                             stringByAppendingPathComponent:@"descriptors"];
-        if (!TMIsDirectory(descDir)) continue;
-        NSArray<NSString *> *folders = [[fm contentsOfDirectoryAtPath:descDir error:nil]
-                                        sortedArrayUsingSelector:@selector(compare:)] ?: @[];
-        NSUInteger folderSeen = 0;
-        for (NSString *folder in folders) {
-            if (++folderSeen > 128 || [folder hasPrefix:@"."] || !TMIsSafeComponent(folder)) continue;
-            NSString *path = [descDir stringByAppendingPathComponent:folder];
-            if (!TMPathInside(path, descDir) || !TMIsDirectory(path)) continue;
-            if ([path.stringByStandardizingPath isEqualToString:avoidPath]) continue;
-            NSString *versionsDir = [path stringByAppendingPathComponent:@"versions"];
-            NSArray<NSString *> *versions = TMNumericSubdirectories(versionsDir);
-            NSUInteger versionSeen = 0;
-            for (NSString *version in versions) {
-                if (++versionSeen > 8) break;
-                NSString *contents = [[versionsDir stringByAppendingPathComponent:version]
-                                      stringByAppendingPathComponent:@"contents"];
-                NSString *candidate = [contents stringByAppendingPathComponent:kMarkerGalleryOptions];
-                NSData *data = [NSData dataWithContentsOfFile:candidate];
-                if (TMIsValidGalleryOptionsData(data)) return data;
+    NSString *descDir = [[extRoot stringByAppendingPathComponent:targetExt]
+                         stringByAppendingPathComponent:@"descriptors"];
+    if (!TMIsDirectory(descDir)) return nil;
+    NSArray<NSString *> *folders = [[fm contentsOfDirectoryAtPath:descDir error:nil]
+                                    sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSUInteger folderSeen = 0;
+    for (NSString *folder in folders) {
+        if (++folderSeen > 128 || [folder hasPrefix:@"."] || !TMIsSafeComponent(folder)) continue;
+        NSString *path = [descDir stringByAppendingPathComponent:folder];
+        if (!TMPathInside(path, descDir) || !TMIsDirectory(path)) continue;
+        if ([skipPaths containsObject:path.stringByStandardizingPath]) continue;
+        NSString *versionsDir = [path stringByAppendingPathComponent:@"versions"];
+        NSArray<NSString *> *versions = TMNumericSubdirectories(versionsDir);
+        NSUInteger versionSeen = 0;
+        for (NSString *version in versions) {
+            if (++versionSeen > 8) break;
+            NSString *contents = [[versionsDir stringByAppendingPathComponent:version]
+                                  stringByAppendingPathComponent:@"contents"];
+            NSString *candidate = [contents stringByAppendingPathComponent:kMarkerGalleryOptions];
+            NSData *data = [NSData dataWithContentsOfFile:candidate];
+            if (TMIsCompleteGalleryOptionsData(data)) {
+                if (templateFolder) *templateFolder = folder;
+                return data;
             }
         }
     }
@@ -1392,15 +1545,32 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 
 - (BOOL)ensureGalleryOptionsInContents:(NSString *)contentsDir
                       descriptorFolder:(NSString *)folder
+                           displayName:(NSString *)displayName
+                             skipPaths:(NSSet<NSString *> *)skipPaths
                         extensionsRoot:(NSString *)extRoot
                                changed:(BOOL *)changed
                                  error:(NSError **)error {
     NSString *path = [contentsDir stringByAppendingPathComponent:kMarkerGalleryOptions];
     NSData *existing = [NSData dataWithContentsOfFile:path];
-    if (TMIsValidGalleryOptionsData(existing)) return YES;
+    if (TMIsCompleteGalleryOptionsData(existing)) return YES;
 
-    NSData *template = [self galleryOptionsTemplateDataAvoidingFolder:folder extensionsRoot:extRoot];
-    NSData *data = template ?: TMDefaultGalleryOptionsData();
+    NSString *templateFolder = nil;
+    NSData *template = [self galleryOptionsTemplateDataInExtension:kExtCollections
+                                                         skipPaths:skipPaths
+                                                    extensionsRoot:extRoot
+                                                    templateFolder:&templateFolder];
+    if (!template) {
+        template = [self galleryOptionsTemplateDataInExtension:kExtCollectionsModern
+                                                     skipPaths:skipPaths
+                                                extensionsRoot:extRoot
+                                                templateFolder:&templateFolder];
+    }
+    NSData *data = template ? TMGalleryOptionsDataWithDisplayName(template, displayName) : nil;
+    NSString *source = templateFolder ? [NSString stringWithFormat:@"collections:%@", templateFolder] : @"embedded";
+    if (!data) {
+        data = TMDefaultGalleryOptionsData(displayName);
+        source = @"embedded";
+    }
     if (!data.length) {
         if (error) *error = TMError(7010, @"Could not serialize default galleryOptions for %@", folder.lastPathComponent);
         return NO;
@@ -1412,9 +1582,10 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         return NO;
     }
     if (changed) *changed = YES;
-    NSLog(@"[tendiesd] galleryOptions written folder=%@ source=%@ bytes=%lu replaced=%d",
-          folder.lastPathComponent, template ? @"device" : @"embedded",
-          (unsigned long)data.length, existing != nil ? 1 : 0);
+    NSInteger existingState = existing == nil ? 0 : (TMIsValidGalleryOptionsData(existing) ? 1 : 2);
+    NSLog(@"[tendiesd] galleryOptions written folder=%@ display=%@ source=%@ bytes=%lu replaced=%ld",
+          folder.lastPathComponent, displayName ?: @"Wallpaper", source,
+          (unsigned long)data.length, (long)existingState);
     return YES;
 }
 
@@ -1426,6 +1597,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 - (BOOL)normalizeCollectionsDescriptorAtPath:(NSString *)folder
                                  displayName:(NSString *)displayName
                          fallbackScreenClass:(NSString *)fallbackScreenClass
+                                   skipPaths:(NSSet<NSString *> *)skipPaths
                               extensionsRoot:(NSString *)extRoot
                                      changed:(BOOL *)changed
                                        error:(NSError **)error {
@@ -1498,6 +1670,8 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         NSError *galleryErr = nil;
         if (![self ensureGalleryOptionsInContents:contentsDir
                                descriptorFolder:folder
+                                    displayName:displayName
+                                      skipPaths:skipPaths
                                  extensionsRoot:extRoot
                                         changed:&galleryChanged
                                           error:&galleryErr]) {
@@ -1865,10 +2039,12 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 /// single-plane LayeredAnimation descriptors by synthesizing the Floating
 /// plane, adding standard CA state blocks, and correcting appearance/index
 /// metadata. Schema 9 adds the Collections contents
-/// `com.apple.posterkit.provider.contents.galleryOptions` archive copied from
-/// a stock descriptor (embedded fallback) and refreshes PosterBoard. Any
-/// failure leaves the schema at the last completed stage so the next request
-/// retries.
+/// `com.apple.posterkit.provider.contents.galleryOptions` archive. Schema 10
+/// re-runs normalization and repairs archives written from the wrong provider
+/// (a valid but `$null`-named archive) with a complete stock Collections
+/// template carrying the managed wallpaper's display name, then refreshes
+/// PosterBoard. Any failure leaves the schema at the last completed stage so
+/// the next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -2060,7 +2236,9 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     }
     NSUInteger normalized = 0;
     BOOL normalizeFailed = NO;
-    if (schema < 9) {
+    NSSet<NSString *> *managedPaths = [self managedDescriptorPathsFromRecords:updatedManifest
+                                                                extensionsRoot:extRoot];
+    if (schema < kCurrentManifestSchema) {
         for (NSUInteger i = 0; i < updatedManifest.count; i++) {
             id obj = updatedManifest[i];
             if (![obj isKindOfClass:NSDictionary.class]) continue;
@@ -2086,6 +2264,7 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                 if (![self normalizeCollectionsDescriptorAtPath:path
                                                      displayName:recordName ?: @"Wallpaper"
                                              fallbackScreenClass:screenClass
+                                                       skipPaths:managedPaths
                                                   extensionsRoot:extRoot
                                                          changed:&didChange
                                                            error:&normErr]) {
@@ -2464,13 +2643,59 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
         totalEntries += children.count;
         NSUInteger shown = MIN(children.count, (NSUInteger)64);
         NSArray<NSString *> *names = shown ? [children subarrayWithRange:NSMakeRange(0, shown)] : @[];
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        [text appendFormat:@"%@: entries=%lu names=[%@]\n", cache, (unsigned long)children.count,
+         TMShortList(names, 64, 1600)];
+        NSUInteger detailShown = MIN(children.count, (NSUInteger)12);
+        for (NSUInteger i = 0; i < detailShown; i++) {
+            NSString *child = children[i];
+            if ([child hasPrefix:@"."]) continue;
+            NSString *full = [cache stringByAppendingPathComponent:child];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            BOOL isFile = [attrs[NSFileType] isEqualToString:NSFileTypeRegular];
+            NSString *summary = @"(not a regular file)";
+            if (isFile) {
+                NSData *head = nil;
+                if (size > 0 && size <= 512 * 1024) {
+                    head = [NSData dataWithContentsOfFile:full options:NSDataReadingMappedIfSafe error:nil];
+                } else if (size > 512 * 1024) {
+                    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:full];
+                    if (fh) {
+                        @try { head = [fh readDataOfLength:4096]; } @catch (NSException *e) { head = nil; } @finally { [fh closeFile]; }
+                        summary = [NSString stringWithFormat:@"oversized size=%llu headBytes=%lu", size, (unsigned long)head.length];
+                    }
+                }
+                if (head.length) {
+                    id plist = [NSPropertyListSerialization propertyListWithData:head
+                                                                          options:NSPropertyListImmutable
+                                                                           format:NULL error:nil];
+                    if (plist) {
+                        summary = [NSString stringWithFormat:@"plist size=%llu %@", size,
+                                   TMSummarizePlistValue(plist, 0)];
+                    } else if (size <= 512 * 1024) {
+                        NSString *raw = [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding];
+                        if (!raw) raw = [[NSString alloc] initWithData:head encoding:NSISOLatin1StringEncoding];
+                        raw = [raw stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"];
+                        if (raw.length > 240) raw = [[raw substringToIndex:240] stringByAppendingString:@"…"];
+                        summary = [NSString stringWithFormat:@"raw size=%llu \"%@\"", size, raw ?: @""];
+                    }
+                } else if (size == 0) {
+                    summary = @"empty size=0";
+                }
+            }
+            [entries addObject:@{ @"name": child, @"bytes": @(size), @"summary": summary }];
+            [text appendFormat:@"  %@: %@\n", child, summary];
+        }
+        if (children.count > detailShown) {
+            [text appendFormat:@"  … %lu more entries not expanded\n", (unsigned long)(children.count - detailShown)];
+        }
         [caches addObject:@{
             @"path": cache,
             @"entries": @(children.count),
-            @"names": names
+            @"names": names,
+            @"details": entries
         }];
-        [text appendFormat:@"%@: entries=%lu names=[%@]\n", cache, (unsigned long)children.count,
-         TMShortList(names, 64, 1600)];
     }
     if (cachePaths.count == 0) [text appendString:@"(no GalleryCache directories)\n"];
     return @{ @"ok": @YES, @"totalEntries": @(totalEntries), @"caches": caches, @"text": text };
@@ -2491,6 +2716,9 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     NSString *descID = rawID ? [rawID stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
     [lines addObject:[NSString stringWithFormat:@"descriptor id=%@ size=%llu", descID.length ? descID : @"(missing)", TMDirectorySize(path)]];
     if (descID.length == 0) warn(@"missing descriptor identifier");
+    NSArray<NSString *> *descriptorRootNames = [[fm contentsOfDirectoryAtPath:path error:nil]
+                                                 sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    [lines addObject:[NSString stringWithFormat:@"  descriptor root: [%@]", TMShortList(descriptorRootNames, 24, 700)]];
 
     NSString *targetClass = [self resolvedScreenClassForRequest:@{} updateCache:NO];
     NSString *deviceModel = [self resolvedDeviceModelForRequest:@{} updateCache:NO];
@@ -2509,7 +2737,11 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
     for (NSString *version in versions) {
         NSString *versionDir = [versionsDir stringByAppendingPathComponent:version];
         NSString *contentsDir = [versionDir stringByAppendingPathComponent:@"contents"];
-        [lines addObject:[NSString stringWithFormat:@"version %@: contents=%@", version, TMIsDirectory(contentsDir) ? @"present" : @"MISSING"]];
+        NSArray<NSString *> *versionRootNames = [[fm contentsOfDirectoryAtPath:versionDir error:nil]
+                                                 sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        [lines addObject:[NSString stringWithFormat:@"version %@: contents=%@ root=[%@]",
+                          version, TMIsDirectory(contentsDir) ? @"present" : @"MISSING",
+                          TMShortList(versionRootNames, 24, 500)]];
         if (!TMIsDirectory(contentsDir)) {
             warn([NSString stringWithFormat:@"v%@ missing contents directory", version]);
             continue;
@@ -2536,15 +2768,41 @@ static NSDictionary *TMPreferenceSummary(NSString *path) {
                                                                    options:NSPropertyListImmutable
                                                                     format:NULL error:nil];
             NSArray *objects = gallery[@"$objects"];
-            NSDictionary *opts = objects.count > 1 && [objects[1] isKindOfClass:NSDictionary.class] ? objects[1] : nil;
+            NSDictionary *opts = TMGalleryOptionsDictionaryFromArchive(gallery);
+            if (!opts) {
+                warn([NSString stringWithFormat:@"v%@ galleryOptions has no ATXPosterDescriptorGalleryOptions root", version]);
+            }
             id displayKey = [opts[@"displayNameLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"displayNameLocalizationKey"][@"CF$UID"] : nil;
             id descKey = [opts[@"descriptiveTextLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"descriptiveTextLocalizationKey"][@"CF$UID"] : nil;
             id spokenKey = [opts[@"spokenNameLocalizationKey"] isKindOfClass:NSDictionary.class] ? opts[@"spokenNameLocalizationKey"][@"CF$UID"] : nil;
+            id displayObj = nil;
+            if ([displayKey isKindOfClass:NSNumber.class]) {
+                NSUInteger uid = [displayKey unsignedIntegerValue];
+                if (uid < objects.count) displayObj = objects[uid];
+            }
             [lines addObject:[NSString stringWithFormat:
-                @"  galleryOptions: valid bytes=%lu displayKey=%@ descriptiveKey=%@ spokenKey=%@ landscapeSuggest=%@ eligibleMadeForFocus=%@ shuffle=%@",
-                (unsigned long)galleryData.length, TMDescribePlistValue(displayKey), TMDescribePlistValue(descKey),
+                @"  galleryOptions: valid complete=%d bytes=%lu objects=%lu displayKey=%@ displayValue=%@ descriptiveKey=%@ spokenKey=%@ landscapeSuggest=%@ eligibleMadeForFocus=%@ shuffle=%@",
+                TMIsCompleteGalleryOptionsData(galleryData) ? 1 : 0,
+                (unsigned long)galleryData.length, (unsigned long)objects.count,
+                TMDescribePlistValue(displayKey), TMSummarizePlistValue(displayObj, 0),
+                TMDescribePlistValue(descKey),
                 TMDescribePlistValue(spokenKey), TMDescribePlistValue(opts[@"allowsSystemSuggestedComplicationsInLandscape"]),
                 TMDescribePlistValue(opts[@"onlyEligibleForMadeForFocusSection"]), TMDescribePlistValue(opts[@"shouldShowAsShuffleStack"])]];
+            if (!TMIsCompleteGalleryOptionsData(galleryData)) {
+                warn([NSString stringWithFormat:@"v%@ galleryOptions missing display name (null key)", version]);
+            }
+        }
+
+        NSArray<NSString *> *sidecars = @[
+            @".com.apple.posterkit.provider.contents.configurableOptions.plist",
+            @".com.apple.posterkit.provider.containerURL.posterDescriptorGalleryOptions.plist"
+        ];
+        for (NSString *sidecar in sidecars) {
+            NSString *sidecarPath = [contentsDir stringByAppendingPathComponent:sidecar];
+            if (![fm fileExistsAtPath:sidecarPath]) continue;
+            id scObj = TMReadPlist(sidecarPath);
+            [lines addObject:[NSString stringWithFormat:@"  %@: %@", sidecar,
+                              scObj ? TMSummarizePlistValue(scObj, 0) : @"INVALID/UNREADABLE"]];
         }
 
         NSString *userInfoPath = [contentsDir stringByAppendingPathComponent:kMarkerUserInfo];
@@ -3014,6 +3272,92 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     return out;
 }
 
+/// Scans the user crash-report directories for PosterBoard / CollectionsPoster
+/// entries. Reads a bounded head of the newest matching reports so the log
+/// bundle shows whether the extension rejected a managed descriptor.
+- (NSString *)crashReportSnapshot {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *dirs = @[
+        @"/var/mobile/Library/Logs/CrashReporter",
+        @"/var/mobile/Library/Logs/DiagnosticReports",
+        @"/var/jb/var/mobile/Library/Logs/CrashReporter",
+        @"/var/jb/var/mobile/Library/Logs/DiagnosticReports"
+    ];
+    NSArray<NSString *> *tokens = @[ @"collection", @"posterboard", @"poster", @"wallpaper" ];
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    NSMutableArray<NSString *> *dirNotes = [NSMutableArray array];
+    for (NSString *dir in dirs) {
+        if (!TMIsDirectory(dir)) {
+            [dirNotes addObject:[NSString stringWithFormat:@"%@: missing/unreadable", dir]];
+            continue;
+        }
+        NSArray<NSString *> *children = [[fm contentsOfDirectoryAtPath:dir error:nil]
+                                         sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        NSUInteger matched = 0;
+        for (NSString *name in children) {
+            if ([name hasPrefix:@"."] || !TMIsSafeComponent(name)) continue;
+            NSString *lower = name.lowercaseString;
+            BOOL hit = NO;
+            for (NSString *token in tokens) {
+                if ([lower containsString:token]) { hit = YES; break; }
+            }
+            if (!hit) continue;
+            NSString *full = [dir stringByAppendingPathComponent:name];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
+            if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+            matched++;
+            [candidates addObject:@{
+                @"path": full,
+                @"name": name,
+                @"mtime": attrs[NSFileModificationDate] ?: [NSDate dateWithTimeIntervalSince1970:0],
+                @"size": attrs[NSFileSize] ?: @0
+            }];
+        }
+        [dirNotes addObject:[NSString stringWithFormat:@"%@: entries=%lu matched=%lu", dir, (unsigned long)children.count, (unsigned long)matched]];
+    }
+    [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"mtime"] compare:a[@"mtime"]];
+    }];
+    NSMutableString *out = [NSMutableString string];
+    [out appendString:[dirNotes componentsJoinedByString:@"\n"]];
+    [out appendString:@"\n"];
+    if (candidates.count == 0) {
+        [out appendString:@"(no matching crash logs)\n"];
+        return out;
+    }
+    NSUInteger limit = MIN(candidates.count, (NSUInteger)12);
+    [out appendFormat:@"matching reports: %lu (showing newest %lu)\n", (unsigned long)candidates.count, (unsigned long)limit];
+    for (NSUInteger i = 0; i < limit; i++) {
+        NSDictionary *c = candidates[i];
+        NSString *full = c[@"path"];
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        fmt.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        NSString *when = [fmt stringFromDate:c[@"mtime"]];
+        unsigned long long size = [c[@"size"] unsignedLongLongValue];
+        [out appendFormat:@"\n=== %@ (%@, %llu bytes) ===\n", c[@"name"], when, size];
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:full];
+        if (!fh) {
+            [out appendString:@"(unreadable)\n"];
+            continue;
+        }
+        NSData *head = nil;
+        @try { head = [fh readDataOfLength:(NSUInteger)MIN(size, (unsigned long long)(32 * 1024))]; }
+        @catch (NSException *e) { head = nil; }
+        @finally { [fh closeFile]; }
+        if (!head.length) {
+            [out appendString:@"(empty/unreadable)\n"];
+            continue;
+        }
+        NSString *text = [[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding];
+        if (!text) text = [[NSString alloc] initWithData:head encoding:NSISOLatin1StringEncoding];
+        if (text.length > 6000) text = [[text substringToIndex:6000] stringByAppendingString:@"\n…(truncated)"];
+        [out appendString:text ?: @"(decode failed)"];
+        if (![out hasSuffix:@"\n"]) [out appendString:@"\n"];
+    }
+    return out;
+}
+
 - (NSDictionary *)opCollectLogs:(NSDictionary *)request {
     NSDictionary *diag = [self opDiagnostics];
     if (![diag[@"ok"] boolValue]) return diag;
@@ -3155,10 +3499,25 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
                 break;
             }
             [lines addObject:[NSString stringWithFormat:@"  %@/%@: %@", ext, folder, [self descriptorDetailLineForPath:path]]];
+            // Stock Collections descriptors carry the galleryOptions shape the
+            // picker expects; dump their internals too so the next report shows
+            // exactly what a complete archive looks like on this device.
+            if ([ext isEqualToString:kExtCollections] || [ext isEqualToString:kExtCollectionsModern]) {
+                NSDictionary *inspection = [self inspectDescriptorAtPath:path];
+                NSString *detail = [inspection[@"text"] isKindOfClass:NSString.class] ? inspection[@"text"] : nil;
+                if (detail.length) {
+                    for (NSString *detailLine in [detail componentsSeparatedByString:@"\n"]) {
+                        [lines addObject:[@"    " stringByAppendingString:detailLine]];
+                    }
+                }
+            }
             shown++;
         }
         if (shown == 0) [lines addObject:[NSString stringWithFormat:@"  %@: (no descriptor folders)", ext]];
     }
+    [lines addObject:@""];
+    [lines addObject:@"--- Crash logs (CollectionsPoster/PosterBoard) ---"];
+    [lines addObject:[self crashReportSnapshot]];
     [lines addObject:@""];
     [lines addObject:@"--- tendiesd.log tail (max 192 KiB) ---"];
     [lines addObject:TMTailFile(@"/var/jb/var/log/tendiesd.log", (NSUInteger)(192 * 1024))];
@@ -3271,6 +3630,9 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     NSMutableArray<NSString *> *failures = [NSMutableArray array];
     NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
     NSMutableSet<NSString *> *usedIDs = [self collectDescriptorIdentifiersInExtensionsRoot:extRoot];
+    NSArray *existingManifest = [self loadManifest];
+    NSSet<NSString *> *managedPaths = [self managedDescriptorPathsFromRecords:existingManifest
+                                                                extensionsRoot:extRoot];
     NSString *screenClass = [self resolvedScreenClassForRequest:request updateCache:YES];
     NSString *deviceModel = [self resolvedDeviceModelForRequest:request updateCache:NO];
     if (!TMIsValidScreenClass(screenClass)) {
@@ -3340,6 +3702,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if (![self normalizeCollectionsDescriptorAtPath:sourceFolder
                                                  displayName:displayName
                                          fallbackScreenClass:screenClass
+                                               skipPaths:managedPaths
                                               extensionsRoot:extRoot
                                                      changed:&normalized
                                                        error:&normErr]) {
