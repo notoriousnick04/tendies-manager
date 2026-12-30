@@ -1,8 +1,8 @@
 #import "TMImageCache.h"
 #import <ImageIO/ImageIO.h>
 
-static const CGFloat kPreviewMaxPixel = 420.0;
-static const NSUInteger kPreviewMaxFrames = 24;
+static const CGFloat kPreviewMaxPixel = 360.0;
+static const NSUInteger kPreviewMaxFrames = 18;
 
 @implementation TMAnimatedImage
 
@@ -53,12 +53,12 @@ static UIImage *TMDecodeFrame(CGImageSourceRef source, size_t index, CGFloat max
     return image;
 }
 
-static TMAnimatedImage *TMDecodePreviewData(NSData *data) {
+static TMAnimatedImage *TMDecodePreviewData(NSData *data, BOOL animate) {
     if (data.length == 0) return nil;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return nil;
 
-    size_t count = CGImageSourceGetCount(source);
+    size_t count = animate ? CGImageSourceGetCount(source) : 1;
     TMAnimatedImage *result = [[TMAnimatedImage alloc] init];
     if (count <= 1) {
         UIImage *poster = TMDecodeFrame(source, 0, kPreviewMaxPixel);
@@ -93,8 +93,42 @@ static TMAnimatedImage *TMDecodePreviewData(NSData *data) {
     return result;
 }
 
+/// wsrv.nl resizes and recompresses the preview, and caches it at the edge for
+/// a year. Static JPEG frames are ~40 KB; resized GIFs a fraction of the original.
+static NSURL *TMProxyURL(NSURL *rawURL, NSString *options) {
+    NSString *inner = rawURL.absoluteString;
+    if ([inner hasPrefix:@"https://"]) inner = [inner substringFromIndex:8];
+    else if ([inner hasPrefix:@"http://"]) inner = [inner substringFromIndex:7];
+    NSString *escaped = [inner stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet];
+    if (escaped.length == 0) return nil;
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://wsrv.nl/?url=%@&%@", escaped, options]];
+}
+
+@interface TMImageLoadTask : NSObject <TMImageLoadTask>
+@property (atomic, assign) BOOL cancelled;
+@property (nonatomic, strong, nullable) NSURLSessionDataTask *staticTask;
+@property (nonatomic, strong, nullable) NSURLSessionDataTask *animTask;
+@property (nonatomic, strong, nullable) NSURLSessionDataTask *fallbackTask;
+@property (nonatomic, strong, nullable) TMAnimatedImage *staticImage;
+@property (nonatomic, assign) BOOL finalDelivered;
+@property (nonatomic, assign) BOOL fallbackStarted;
+@end
+
+@implementation TMImageLoadTask
+- (void)cancel {
+    self.cancelled = YES;
+    [self.staticTask cancel];
+    [self.animTask cancel];
+    [self.fallbackTask cancel];
+    self.staticTask = nil;
+    self.animTask = nil;
+    self.fallbackTask = nil;
+}
+@end
+
 @interface TMImageCache ()
 @property (nonatomic, strong) NSCache<NSString *, TMAnimatedImage *> *memory;
+@property (nonatomic, strong) NSURLSession *session;
 @end
 
 @implementation TMImageCache
@@ -107,12 +141,49 @@ static TMAnimatedImage *TMDecodePreviewData(NSData *data) {
         cache.memory = [[NSCache alloc] init];
         cache.memory.totalCostLimit = 48 * 1024 * 1024;
         cache.memory.countLimit = 80;
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
+        config.timeoutIntervalForRequest = 20;
+        config.timeoutIntervalForResource = 60;
+        config.HTTPMaximumConnectionsPerHost = 8;
+        cache.session = [NSURLSession sessionWithConfiguration:config];
     });
     return cache;
 }
 
-- (NSURLSessionDataTask *)loadPreviewAtURL:(NSURL *)url
-                                completion:(void (^)(TMAnimatedImage *_Nullable))completion {
+- (void)fetchURL:(NSURL *)url
+        animate:(BOOL)animate
+       loadTask:(TMImageLoadTask *)loadTask
+     isStaticLeg:(BOOL)isStaticLeg
+     onDeliver:(void (^)(TMAnimatedImage *_Nullable image))deliver {
+    NSURLSessionDataTask *task =
+        [self.session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (error.code == NSURLErrorCancelled) return;
+            BOOL ok = !error && data.length > 0 &&
+                (![response isKindOfClass:NSHTTPURLResponse.class] ||
+                 ((NSHTTPURLResponse *)response).statusCode == 200);
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!loadTask.cancelled) deliver(nil);
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    TMAnimatedImage *image = TMDecodePreviewData(data, animate);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (!loadTask.cancelled) deliver(image);
+                    });
+                }
+            });
+        }];
+    if (isStaticLeg) loadTask.staticTask = task;
+    else loadTask.animTask = task;
+    [task resume];
+}
+
+- (id<TMImageLoadTask>)loadPreviewAtURL:(NSURL *)url
+                               progress:(void (^)(TMAnimatedImage *_Nullable))progress
+                             completion:(void (^)(TMAnimatedImage *_Nullable))completion {
     if (!url) {
         dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
         return nil;
@@ -124,30 +195,85 @@ static TMAnimatedImage *TMDecodePreviewData(NSData *data) {
         return nil;
     }
 
-    NSURLSessionDataTask *task =
-        [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            if (error.code == NSURLErrorCancelled) return;
-            if (error || data.length == 0) {
-                dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
-                return;
-            }
-            if ([response isKindOfClass:NSHTTPURLResponse.class] &&
-                ((NSHTTPURLResponse *)response).statusCode != 200) {
-                dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
-                return;
-            }
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                @autoreleasepool {
-                    TMAnimatedImage *image = TMDecodePreviewData(data);
-                    if (image) {
-                        [self.memory setObject:image forKey:key cost:image.memoryCost];
-                    }
-                    dispatch_async(dispatch_get_main_queue(), ^{ completion(image); });
+    TMImageLoadTask *loadTask = [[TMImageLoadTask alloc] init];
+    BOOL isGIF = [url.pathExtension.lowercaseString isEqualToString:@"gif"];
+
+    __weak typeof(self) weakSelf = self;
+    void (^deliverFinal)(TMAnimatedImage *) = ^(TMAnimatedImage *image) {
+        TMImageCache *strongSelf = weakSelf;
+        if (!strongSelf || loadTask.cancelled || loadTask.finalDelivered) return;
+        loadTask.finalDelivered = YES;
+        if (image) {
+            [strongSelf.memory setObject:image forKey:key cost:image.memoryCost];
+        }
+        completion(image);
+    };
+
+    void (^startRawFallback)(void) = ^{
+        if (loadTask.cancelled || loadTask.fallbackStarted || loadTask.finalDelivered) return;
+        loadTask.fallbackStarted = YES;
+        NSURLSessionDataTask *task =
+            [weakSelf.session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                if (error.code == NSURLErrorCancelled) return;
+                if (error || data.length == 0) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ deliverFinal(nil); });
+                    return;
                 }
-            });
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    @autoreleasepool {
+                        TMAnimatedImage *image = TMDecodePreviewData(data, isGIF);
+                        dispatch_async(dispatch_get_main_queue(), ^{ deliverFinal(image); });
+                    }
+                });
+            }];
+        loadTask.fallbackTask = task;
+        [task resume];
+    };
+
+    if (!isGIF) {
+        [self fetchURL:url animate:NO loadTask:loadTask isStaticLeg:NO onDeliver:^(TMAnimatedImage *image) {
+            deliverFinal(image);
         }];
-    [task resume];
-    return task;
+        return loadTask;
+    }
+
+    NSURL *staticURL = TMProxyURL(url, @"w=360&output=jpg&q=72");
+    NSURL *animURL = TMProxyURL(url, @"w=360&output=gif");
+    if (!staticURL || !animURL) {
+        startRawFallback();
+        return loadTask;
+    }
+
+    __block BOOL animFailed = NO;
+    __block BOOL staticFailed = NO;
+    void (^checkBothFailed)(void) = ^{
+        if (animFailed && staticFailed && !loadTask.finalDelivered && !loadTask.fallbackStarted) {
+            startRawFallback();
+        }
+    };
+
+    [self fetchURL:staticURL animate:NO loadTask:loadTask isStaticLeg:YES onDeliver:^(TMAnimatedImage *image) {
+        if (image) {
+            loadTask.staticImage = image;
+            if (!loadTask.finalDelivered && progress) progress(image);
+        } else {
+            staticFailed = YES;
+            checkBothFailed();
+        }
+    }];
+    [self fetchURL:animURL animate:YES loadTask:loadTask isStaticLeg:NO onDeliver:^(TMAnimatedImage *image) {
+        if (image) {
+            deliverFinal(image);
+        } else {
+            animFailed = YES;
+            if (loadTask.staticImage) {
+                deliverFinal(loadTask.staticImage);
+            } else {
+                checkBothFailed();
+            }
+        }
+    }];
+    return loadTask;
 }
 
 @end

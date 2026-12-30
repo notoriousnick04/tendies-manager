@@ -10,14 +10,20 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSUInteger)memoryCost;
 @end
 
+@protocol TMImageLoadTask <NSObject>
+- (void)cancel;
+@end
+
 @interface TMImageCache : NSObject
 
 + (instancetype)sharedCache;
 
-/// Returns a cancelable task, or nil when the image is already cached.
-/// Completion runs on the main queue and is skipped if the task is cancelled.
-- (nullable NSURLSessionDataTask *)loadPreviewAtURL:(NSURL *)url
-                                         completion:(void (^)(TMAnimatedImage *_Nullable image))completion;
+/// Loads a community preview over a fast resized proxy: a small static frame
+/// arrives first (progress), then the animated preview (completion). Falls back
+/// to the original URL when the proxy is unavailable.
+- (nullable id<TMImageLoadTask>)loadPreviewAtURL:(NSURL *)url
+                                       progress:(nullable void (^)(TMAnimatedImage *partial))progress
+                                     completion:(void (^)(TMAnimatedImage *_Nullable image))completion;
 
 @end
 

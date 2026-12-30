@@ -10,7 +10,7 @@ NSNotificationName const TMInstalledWallpapersDidChangeNotification = @"TMInstal
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *creatorLabel;
 @property (nonatomic, copy, nullable) NSString *requestedURL;
-@property (nonatomic, strong, nullable) NSURLSessionDataTask *previewTask;
+@property (nonatomic, strong, nullable) id<TMImageLoadTask> previewTask;
 - (void)configureWithWallpaper:(TMCommunityWallpaper *)wallpaper;
 - (void)stopAnimatingPreview;
 @end
@@ -91,10 +91,18 @@ NSNotificationName const TMInstalledWallpapersDidChangeNotification = @"TMInstal
     self.requestedURL = urlString;
     __weak typeof(self) weakSelf = self;
     self.previewTask = [[TMImageCache sharedCache] loadPreviewAtURL:wallpaper.previewURL
+                                                          progress:^(TMAnimatedImage *partial) {
+        TMCommunityCell *cell = weakSelf;
+        if (!cell || ![cell.requestedURL isEqualToString:urlString]) return;
+        if (cell.previewView.animationImages.count == 0 && partial.poster) {
+            cell.previewView.image = partial.poster;
+        }
+    }
                                                          completion:^(TMAnimatedImage *image) {
         TMCommunityCell *cell = weakSelf;
         if (!cell || ![cell.requestedURL isEqualToString:urlString] || !image) return;
         if (image.frames.count > 0) {
+            cell.previewView.image = nil;
             cell.previewView.animationImages = image.frames;
             cell.previewView.animationDuration = image.duration;
             cell.previewView.animationRepeatCount = 0;
