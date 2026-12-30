@@ -9,14 +9,14 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.12";
+NSString *const TMDaemonVersion = @"1.4.13";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 10;
+static const NSInteger kCurrentManifestSchema = 11;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -595,6 +595,77 @@ static BOOL TMEnsureStandardStatesInMainCAMLPreservingOwnership(NSString *mainPa
     if (missingTransitions) [insertion appendString:TMStandardTransitionsXML];
     NSMutableString *updated = [text mutableCopy];
     [updated insertString:insertion atIndex:closeRange.location];
+    if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
+    if (changed) *changed = YES;
+    return YES;
+}
+
+// iOS 26 pack descriptors can carry Liquid Glass backdrop layers
+// (CABackdropLayer + CASDFLayer/CASDFElementLayer/CASDFGlassDisplacementEffect).
+// iOS 18 WallpaperKit traps EXC_BREAKPOINT on those nodes when CollectionsPoster
+// tries to preview them. Strip the whole subtree and every state/transition
+// reference into it; the wallpaper renders as a plain layered animation.
+static NSString *TMLiquidGlassNodePattern(void) {
+    return @"<CABackdropLayer\\b[^>]*>.*?</CABackdropLayer>"
+           @"|<CASDFLayer\\b[^>]*>.*?</CASDFLayer>"
+           @"|<CASDFElementLayer\\b[^>]*/>|<CASDFElementLayer\\b[^>]*>.*?</CASDFElementLayer>"
+           @"|<CAFilter\\b[^>]*filter=\"displacementMap\"[^>]*/>"
+           @"|<effect\\b[^>]*type=\"CASDFGlassDisplacementEffect\"[^>]*/>";
+}
+
+static BOOL TMStripLiquidGlassFromMainCAMLPreservingOwnership(NSString *mainPath, BOOL *changed) {
+    NSData *data = [NSData dataWithContentsOfFile:mainPath];
+    if (!data || data.length > 32u * 1024u * 1024u) return YES;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (text.length == 0) return YES;
+
+    NSRegularExpressionOptions dotall = NSRegularExpressionDotMatchesLineSeparators;
+    NSRegularExpression *nodeRegex = [NSRegularExpression regularExpressionWithPattern:TMLiquidGlassNodePattern()
+                                                                               options:dotall error:nil];
+    if (!nodeRegex) return YES;
+
+    // Collect IDs declared by glass nodes before removing them so their state
+    // entries are removed with the subtree.
+    NSMutableSet<NSString *> *glassIDs = [NSMutableSet set];
+    NSRegularExpression *idRegex = [NSRegularExpression regularExpressionWithPattern:@"\\bid=\"([^\"]+)\"" options:0 error:nil];
+    for (NSTextCheckingResult *m in [nodeRegex matchesInString:text options:0 range:NSMakeRange(0, text.length)]) {
+        NSString *node = [text substringWithRange:m.range];
+        for (NSTextCheckingResult *idm in [idRegex matchesInString:node options:0 range:NSMakeRange(0, node.length)]) {
+            NSString *ident = [node substringWithRange:[idm rangeAtIndex:1]];
+            if (ident.length) [glassIDs addObject:ident];
+        }
+    }
+
+    NSMutableString *updated = [text mutableCopy];
+    NSArray<NSTextCheckingResult *> *nodeMatches = [nodeRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)];
+    for (NSInteger i = (NSInteger)nodeMatches.count - 1; i >= 0; i--) {
+        NSRange r = nodeMatches[(NSUInteger)i].range;
+        // Include the line's indentation and trailing newline for a clean document.
+        NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
+        NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
+        NSRange cut = NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location);
+        if (cut.length <= updated.length) [updated deleteCharactersInRange:cut];
+    }
+
+    NSString *statePattern = @"<LKStateSetValue\\b[^>]*targetId=\"([^\"]+)\"[^>]*>.*?</LKStateSetValue>";
+    NSRegularExpression *stateRegex = [NSRegularExpression regularExpressionWithPattern:statePattern options:dotall error:nil];
+    for (NSInteger i = (NSInteger)[stateRegex numberOfMatchesInString:updated options:0 range:NSMakeRange(0, updated.length)] - 1; i >= 0; i--) {
+        NSTextCheckingResult *m = [stateRegex matchesInString:updated options:0 range:NSMakeRange(0, updated.length)][(NSUInteger)i];
+        NSString *target = [updated substringWithRange:[m rangeAtIndex:1]];
+        if (![glassIDs containsObject:target]) continue;
+        NSRange r = m.range;
+        NSRange lineStart = [updated lineRangeForRange:NSMakeRange(r.location, 0)];
+        NSRange lineEnd = [updated lineRangeForRange:NSMakeRange(NSMaxRange(r) - 1, 0)];
+        [updated deleteCharactersInRange:NSMakeRange(lineStart.location, NSMaxRange(lineEnd) - lineStart.location)];
+    }
+
+    // Empty <modules/> is another unsupported iOS 26 document section.
+    [updated replaceOccurrencesOfString:@"    <modules/>\n" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
+    [updated replaceOccurrencesOfString:@"<modules/>" withString:@"" options:0 range:NSMakeRange(0, updated.length)];
+
+    BOOL removed = ![updated isEqualToString:text];
+    if (!removed) return YES;
     if (!TMWriteDataPreservingOwnership([updated dataUsingEncoding:NSUTF8StringEncoding], mainPath)) return NO;
     if (changed) *changed = YES;
     return YES;
@@ -1932,6 +2003,12 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                         return NO;
                     }
                     if (caChanged) didChange = YES;
+                    BOOL glassChanged = NO;
+                    if (!TMStripLiquidGlassFromMainCAMLPreservingOwnership([caDir stringByAppendingPathComponent:@"main.caml"], &glassChanged)) {
+                        if (error) *error = TMError(7013, @"Could not sanitize %@/main.caml Liquid Glass nodes", child);
+                        return NO;
+                    }
+                    if (glassChanged) didChange = YES;
                     if (canonicalRepair) {
                         BOOL stateChanged = NO;
                         if (!TMEnsureStandardStatesInMainCAMLPreservingOwnership([caDir stringByAppendingPathComponent:@"main.caml"], &stateChanged)) {

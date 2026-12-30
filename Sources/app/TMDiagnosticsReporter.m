@@ -7,7 +7,7 @@ NSNotificationName const TMDiagnosticsReporterDidUpdateNotification = @"TMDiagno
 
 static NSString *const kTMPasteEndpoint = @"https://paste.rs/";
 static NSString *const kTMDpasteEndpoint = @"https://dpaste.com/api/v2/";
-static NSString *const kTMUserAgent = @"TendiesManager/1.4.12";
+static NSString *const kTMUserAgent = @"TendiesManager/1.4.13";
 
 static NSString *const kReportURLKey = @"TMReportLastURL";
 static NSString *const kReportIssueURLKey = @"TMReportLastIssueURL";
