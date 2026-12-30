@@ -1,17 +1,17 @@
 Package: com.killywilly.tendiesmanager
 Name: Tendies Manager
-Version: 1.4.0
+Version: 1.4.1
 Architecture: iphoneos-arm64
 Description: Install, list, and remove .tendies PosterBoard wallpaper packs on iOS 18. Includes a root helper daemon that writes descriptors into PosterBoard's extension store.
 Maintainer: killywilly <killywilly@users.noreply.github.com>
 Author: killywilly
 Section: Tweaks
 Depends: firmware (>= 16.0)
-Installed-Size: 508
-Filename: debs/com.killywilly.tendiesmanager_1.4.0_iphoneos-arm64.deb
-Size: 132632
-MD5sum: e4dba4b5d83710c9818c01edd807b840
-SHA1: d94fef3987bdecc75b9c753ba2236e152fdf5f57
-SHA256: 77e36fc7f16e936bf97d33b32bb885cfe38e34ee8651a4da15cabfda8112d970
-SHA512: 214ebc647e24dd09f5a79156bcb84d87d7c0afa66d6ee03bc66991d07d56145fc44be8391e77d7d873f6330e6aba0dedfba2a33a5e76278f6584438f491cdab5
+Installed-Size: 512
+Filename: debs/com.killywilly.tendiesmanager_1.4.1_iphoneos-arm64.deb
+Size: 134256
+MD5sum: 5b07ecc433ec3458cf28adfaf2cb486e
+SHA1: fa3cae8a656a6d953342935355053651e78e5669
+SHA256: 6dc067fb2069d5493f1141bf89cfbee4be2f0245f9358b9a52fcf2b996062283
+SHA512: b8bf230e4a4c1b55afe761478d6de5be7bf1cce289ca1da9374fe731505647ed2b73733465d9314c253fbfee3a8965acf5e974684f2eb44bc42f2c76779e588c
 

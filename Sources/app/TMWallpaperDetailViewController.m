@@ -1,8 +1,8 @@
 #import "TMWallpaperDetailViewController.h"
 #import "TMCommunityViewController.h"
-#import "TMImageCache.h"
 #import "TMClient.h"
 #import <WebKit/WebKit.h>
+#import <ImageIO/ImageIO.h>
 
 @interface TMWallpaperDetailViewController () <WKNavigationDelegate>
 @property (nonatomic, strong) TMCommunityWallpaper *wallpaper;
@@ -11,16 +11,17 @@
 
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIView *previewContainer;
-@property (nonatomic, strong) UIImageView *posterView;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) UIActivityIndicatorView *previewSpinner;
+@property (nonatomic, strong) UILabel *previewStatusLabel;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *creatorLabel;
 @property (nonatomic, strong) UILabel *metaLabel;
 @property (nonatomic, strong) UILabel *descriptionLabel;
 @property (nonatomic, strong) UIButton *installButton;
 @property (nonatomic, strong) UIActivityIndicatorView *installSpinner;
-@property (nonatomic, strong, nullable) id<TMImageLoadTask> posterTask;
+@property (nonatomic, strong, nullable) NSURLSessionDataTask *previewDataTask;
+@property (nonatomic, copy, nullable) NSString *previewDirectory;
 @property (nonatomic, assign) BOOL installing;
 @property (nonatomic, assign) BOOL installed;
 @property (nonatomic, assign) BOOL previewSettled;
@@ -39,8 +40,11 @@
 }
 
 - (void)dealloc {
-    [_posterTask cancel];
+    [_previewDataTask cancel];
     _webView.navigationDelegate = nil;
+    if (_previewDirectory.length > 0) {
+        [[NSFileManager defaultManager] removeItemAtPath:_previewDirectory error:nil];
+    }
 }
 
 - (void)viewDidLoad {
@@ -62,11 +66,6 @@
     self.previewContainer.layer.borderWidth = 0.5;
     self.previewContainer.layer.borderColor = UIColor.separatorColor.CGColor;
 
-    self.posterView = [[UIImageView alloc] init];
-    self.posterView.translatesAutoresizingMaskIntoConstraints = NO;
-    self.posterView.contentMode = UIViewContentModeScaleAspectFit;
-    [self.previewContainer addSubview:self.posterView];
-
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
     config.allowsInlineMediaPlayback = YES;
     self.webView = [[WKWebView alloc] initWithFrame:CGRectZero configuration:config];
@@ -79,7 +78,7 @@
     self.webView.scrollView.bounces = NO;
     self.webView.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     self.webView.userInteractionEnabled = NO;
-    self.webView.alpha = 0; // stays in the render tree so the GIF animates while the poster is up
+    self.webView.alpha = 0;
     [self.previewContainer addSubview:self.webView];
 
     self.previewSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -87,6 +86,15 @@
     self.previewSpinner.color = UIColor.whiteColor;
     self.previewSpinner.hidesWhenStopped = YES;
     [self.previewContainer addSubview:self.previewSpinner];
+
+    self.previewStatusLabel = [[UILabel alloc] init];
+    self.previewStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    self.previewStatusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    self.previewStatusLabel.textColor = UIColor.lightGrayColor;
+    self.previewStatusLabel.textAlignment = NSTextAlignmentCenter;
+    self.previewStatusLabel.numberOfLines = 0;
+    self.previewStatusLabel.hidden = YES;
+    [self.previewContainer addSubview:self.previewStatusLabel];
 
     self.nameLabel = [[UILabel alloc] init];
     self.nameLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle2];
@@ -158,11 +166,6 @@
         previewWidth,
         [self.previewContainer.heightAnchor constraintEqualToAnchor:self.previewContainer.widthAnchor multiplier:19.5 / 9.0],
 
-        [self.posterView.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor],
-        [self.posterView.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor],
-        [self.posterView.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor],
-        [self.posterView.bottomAnchor constraintEqualToAnchor:self.previewContainer.bottomAnchor],
-
         [self.webView.topAnchor constraintEqualToAnchor:self.previewContainer.topAnchor],
         [self.webView.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor],
         [self.webView.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor],
@@ -170,6 +173,10 @@
 
         [self.previewSpinner.centerXAnchor constraintEqualToAnchor:self.previewContainer.centerXAnchor],
         [self.previewSpinner.centerYAnchor constraintEqualToAnchor:self.previewContainer.centerYAnchor],
+
+        [self.previewStatusLabel.centerYAnchor constraintEqualToAnchor:self.previewContainer.centerYAnchor],
+        [self.previewStatusLabel.leadingAnchor constraintEqualToAnchor:self.previewContainer.leadingAnchor constant:24],
+        [self.previewStatusLabel.trailingAnchor constraintEqualToAnchor:self.previewContainer.trailingAnchor constant:-24],
 
         [textStack.topAnchor constraintEqualToAnchor:self.previewContainer.bottomAnchor constant:16],
         [textStack.leadingAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.leadingAnchor constant:24],
@@ -189,51 +196,130 @@
     [self refreshInstalledState];
 }
 
+#pragma mark - Preview
+
+static size_t TMGIFImageCount(NSData *data) {
+    if (data.length == 0) return 0;
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) return 0;
+    size_t count = CGImageSourceGetCount(source);
+    CFRelease(source);
+    return count;
+}
+
 - (void)loadPreview {
-    if (!self.wallpaper.previewURL) {
-        [self.previewSpinner stopAnimating];
+    NSURL *url = self.wallpaper.previewURL;
+    if (!url) {
+        [self showPreviewUnavailable:@"No animated preview available."];
         return;
     }
     [self.previewSpinner startAnimating];
+    self.previewStatusLabel.hidden = YES;
 
     __weak typeof(self) weakSelf = self;
-    self.posterTask = [[TMImageCache sharedCache] loadPosterAtURL:self.wallpaper.previewURL
-                                                       completion:^(UIImage *image) {
-        TMWallpaperDetailViewController *strongSelf = weakSelf;
-        if (!strongSelf || !image) return;
-        strongSelf.posterView.image = image;
-    }];
+    NSURLSessionDataTask *task =
+        [NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (error.code == NSURLErrorCancelled) return;
+            BOOL ok = !error && data.length > 0 &&
+                (![response isKindOfClass:NSHTTPURLResponse.class] ||
+                 ((NSHTTPURLResponse *)response).statusCode == 200);
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf showPreviewUnavailable:@"Couldn't load the animated preview."];
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    BOOL animated = TMGIFImageCount(data) > 1;
+                    NSString *dirPath = nil;
+                    NSURL *htmlURL = nil;
+                    if (animated) {
+                        dirPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                                   [NSString stringWithFormat:@"tendies-preview-%@", NSUUID.UUID.UUIDString]];
+                        NSFileManager *fm = NSFileManager.defaultManager;
+                        NSError *dirError = nil;
+                        if ([fm createDirectoryAtPath:dirPath withIntermediateDirectories:YES attributes:nil error:&dirError]) {
+                            NSString *gifPath = [dirPath stringByAppendingPathComponent:@"preview.gif"];
+                            NSString *htmlPath = [dirPath stringByAppendingPathComponent:@"index.html"];
+                            NSString *html =
+                                @"<!doctype html><html><head><meta charset='utf-8'>"
+                                 "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                                 "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:transparent;overflow:hidden}"
+                                 "body{display:flex;align-items:center;justify-content:center}"
+                                 "img{max-width:100%;max-height:100%;width:auto;height:auto;display:block}</style>"
+                                 "</head><body><img src='preview.gif'></body></html>";
+                            if ([data writeToFile:gifPath options:NSDataWritingAtomic error:nil] &&
+                                [html writeToFile:htmlPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+                                htmlURL = [NSURL fileURLWithPath:htmlPath];
+                            }
+                        }
+                        if (!htmlURL) {
+                            [fm removeItemAtPath:dirPath error:nil];
+                            dirPath = nil;
+                        }
+                    }
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        TMWallpaperDetailViewController *strongSelf = weakSelf;
+                        if (!strongSelf) {
+                            if (dirPath.length > 0) [[NSFileManager defaultManager] removeItemAtPath:dirPath error:nil];
+                            return;
+                        }
+                        if (!htmlURL) {
+                            [strongSelf showPreviewUnavailable:@"No animated preview available."];
+                            return;
+                        }
+                        strongSelf.previewDirectory = dirPath;
+                        NSURL *base = [NSURL fileURLWithPath:dirPath isDirectory:YES];
+                        [strongSelf.webView loadFileURL:htmlURL allowingReadAccessToURL:base];
+                    });
+                }
+            });
+        }];
+    self.previewDataTask = task;
+    [task resume];
+}
 
-    NSString *src = self.wallpaper.previewURL.absoluteString;
-    src = [src stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
-    NSString *html = [NSString stringWithFormat:
-        @"<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-         "<style>html,body{margin:0;padding:0;width:100%%;height:100%%;background:transparent;overflow:hidden}"
-         "body{display:flex;align-items:center;justify-content:center}"
-         "img{max-width:100%%;max-height:100%%;width:auto;height:auto;display:block;-webkit-user-select:none}</style>"
-         "</head><body><img src='%@'></body></html>", src];
-    [self.webView loadHTMLString:html baseURL:nil];
+- (void)showPreviewUnavailable:(NSString *)message {
+    [self.previewSpinner stopAnimating];
+    self.webView.alpha = 0;
+    self.previewStatusLabel.text = message;
+    self.previewStatusLabel.hidden = NO;
+}
+
+- (void)revealPreviewIfReady {
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:@"(function(){var i=document.images[0];return !!(i&&i.complete&&i.naturalWidth>0);})()"
+                  completionHandler:^(id result, NSError *error) {
+        TMWallpaperDetailViewController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.previewSettled) return;
+        strongSelf.previewSettled = YES;
+        if ([result boolValue]) {
+            [strongSelf.previewSpinner stopAnimating];
+            strongSelf.previewStatusLabel.hidden = YES;
+            strongSelf.webView.alpha = 1;
+        } else {
+            [strongSelf showPreviewUnavailable:@"No animated preview available."];
+        }
+    }];
 }
 
 #pragma mark - WKNavigationDelegate
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    if (self.previewSettled) return;
-    self.previewSettled = YES;
-    self.webView.alpha = 1;
-    [self.previewSpinner stopAnimating];
+    [self revealPreviewIfReady];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (self.previewSettled) return;
     self.previewSettled = YES;
-    [self.previewSpinner stopAnimating];
+    [self showPreviewUnavailable:@"Couldn't play the animated preview."];
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     if (self.previewSettled) return;
     self.previewSettled = YES;
-    [self.previewSpinner stopAnimating];
+    [self showPreviewUnavailable:@"Couldn't play the animated preview."];
 }
 
 #pragma mark - Daemon state
