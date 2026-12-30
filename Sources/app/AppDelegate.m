@@ -1,6 +1,7 @@
 #import "AppDelegate.h"
 #import "TMWallpapersViewController.h"
 #import "TMCommunityViewController.h"
+#import "TMDebugViewController.h"
 
 @implementation AppDelegate
 
@@ -21,8 +22,15 @@
                                                              image:[UIImage systemImageNamed:@"square.grid.2x2.fill"]
                                                              tag:1];
 
+    TMDebugViewController *debug = [[TMDebugViewController alloc] init];
+    UINavigationController *debugNav = [[UINavigationController alloc] initWithRootViewController:debug];
+    debugNav.navigationBar.prefersLargeTitles = YES;
+    debugNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"Debug"
+                                                        image:[UIImage systemImageNamed:@"ladybug.fill"]
+                                                        tag:2];
+
     UITabBarController *tabs = [[UITabBarController alloc] init];
-    tabs.viewControllers = @[ installedNav, communityNav ];
+    tabs.viewControllers = @[ installedNav, communityNav, debugNav ];
     self.window.rootViewController = tabs;
     [self.window makeKeyAndVisible];
 

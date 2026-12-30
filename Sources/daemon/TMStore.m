@@ -9,7 +9,7 @@
 #import <math.h>
 #import <sqlite3.h>
 
-NSString *const TMDaemonVersion = @"1.4.13";
+NSString *const TMDaemonVersion = @"1.4.14";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -3617,6 +3617,39 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     return @{ @"ok": @YES, @"text": text, @"generated": generated, @"version": TMDaemonVersion, @"reason": reason };
 }
 
+- (NSDictionary *)opLogTail:(NSDictionary *)request {
+    static NSString *const logPath = @"/var/jb/var/log/tendiesd.log";
+    NSInteger requested = 160;
+    id rawLines = request[@"lines"];
+    if ([rawLines isKindOfClass:NSNumber.class]) requested = [rawLines integerValue];
+    else if ([rawLines isKindOfClass:NSString.class]) requested = [rawLines integerValue];
+    requested = MAX((NSInteger)20, MIN(requested, (NSInteger)800));
+
+    NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:logPath error:nil];
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    NSString *tail = TMTailFile(logPath, 256u * 1024u);
+    NSArray<NSString *> *allLines = [tail componentsSeparatedByString:@"\n"];
+    NSMutableArray<NSString *> *trimmed = [allLines mutableCopy];
+    // Drop the empty trailing element produced by a final newline.
+    if (trimmed.count > 0 && [trimmed.lastObject length] == 0) [trimmed removeLastObject];
+    NSUInteger start = trimmed.count > (NSUInteger)requested ? trimmed.count - (NSUInteger)requested : 0;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    for (NSUInteger i = start; i < trimmed.count; i++) [kept addObject:trimmed[i]];
+    NSString *text = [kept componentsJoinedByString:@"\n"];
+    if (text.length) text = [text stringByAppendingString:@"\n"];
+
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    fmt.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZZZZZ";
+    NSDate *mtime = attrs[NSFileModificationDate];
+    return @{ @"ok": @YES,
+              @"path": logPath,
+              @"text": text,
+              @"lines": @(kept.count),
+              @"size": @(size),
+              @"mtime": mtime ? [fmt stringFromDate:mtime] : [NSNull null] };
+}
+
 #pragma mark - Install
 
 - (void)removeEntries:(NSArray<NSDictionary *> *)entries extensionsRoot:(NSString *)extRoot {
@@ -4210,6 +4243,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if ([op isEqualToString:@"status"]) return [self opStatus];
             if ([op isEqualToString:@"diagnostics"]) return [self opDiagnostics];
             if ([op isEqualToString:@"collectlogs"]) return [self opCollectLogs:request];
+            if ([op isEqualToString:@"logtail"]) return [self opLogTail:request];
             if ([op isEqualToString:@"list"]) return [self opList];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
