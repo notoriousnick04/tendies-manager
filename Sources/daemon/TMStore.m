@@ -7,14 +7,14 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.4.8";
+NSString *const TMDaemonVersion = @"1.4.9";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 6;
+static const NSInteger kCurrentManifestSchema = 7;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -372,6 +372,142 @@ static BOOL TMFolderLooksLikeCollectionsDescriptor(NSString *folder) {
         }
     }
     return hasWallpaper && !hasPhotosModel;
+}
+
+#pragma mark - Wallpaper shape helpers
+
+static NSArray<NSString *> *TMWallpaperTypeStrings(NSDictionary *wallpaper) {
+    NSMutableArray<NSString *> *types = [NSMutableArray array];
+    id assets = wallpaper[@"assets"];
+    if (![assets isKindOfClass:NSDictionary.class]) return types;
+    for (id groupKey in (NSDictionary *)assets) {
+        id group = ((NSDictionary *)assets)[groupKey];
+        if (![group isKindOfClass:NSDictionary.class]) continue;
+        for (id variantKey in (NSDictionary *)group) {
+            id variant = ((NSDictionary *)group)[variantKey];
+            if (![variant isKindOfClass:NSDictionary.class]) continue;
+            id type = ((NSDictionary *)variant)[@"type"];
+            if ([type isKindOfClass:NSString.class] && ![types containsObject:type]) [types addObject:type];
+        }
+    }
+    return types;
+}
+
+static BOOL TMIsStockLiveOrStillWallpaper(NSDictionary *wallpaper) {
+    NSArray<NSString *> *types = TMWallpaperTypeStrings(wallpaper);
+    if (types.count == 0) return NO;
+    for (NSString *type in types) {
+        if (![type isEqualToString:@"Live"] && ![type isEqualToString:@"Still"]) return NO;
+    }
+    return YES;
+}
+
+static BOOL TMIsModernWallpaperShape(NSDictionary *wallpaper) {
+    id version = wallpaper[@"version"];
+    if ([version isKindOfClass:NSNumber.class] && [(NSNumber *)version integerValue] >= 6) return YES;
+    id family = wallpaper[@"family"];
+    if ([family isKindOfClass:NSString.class]) {
+        NSString *lower = [(NSString *)family lowercaseString];
+        if ([lower isEqualToString:@"marble"] || [lower isEqualToString:@"lavender"]) return YES;
+    }
+    return [TMWallpaperTypeStrings(wallpaper) containsObject:@"ParameterizedCA"];
+}
+
+static BOOL TMParseLogicalScreenClass(NSString *screenClass, double *width, double *height) {
+    if (![screenClass isKindOfClass:NSString.class] || screenClass.length == 0) return NO;
+    NSRange wr = [screenClass rangeOfString:@"w-"];
+    NSRange hr = [screenClass rangeOfString:@"h@"];
+    if (wr.location == NSNotFound || hr.location == NSNotFound || hr.location <= NSMaxRange(wr)) return NO;
+    NSString *w = [screenClass substringToIndex:wr.location];
+    NSString *h = [screenClass substringWithRange:NSMakeRange(NSMaxRange(wr), hr.location - NSMaxRange(wr))];
+    if (!TMPathHasIntegerContent(w) || !TMPathHasIntegerContent(h)) return NO;
+    double wv = w.doubleValue;
+    double hv = h.doubleValue;
+    if (wv < 100.0 || hv < 100.0 || wv > 3000.0 || hv > 4000.0) return NO;
+    if (width) *width = wv;
+    if (height) *height = hv;
+    return YES;
+}
+
+static BOOL TMReadCARootBounds(NSString *mainCamlPath, double *width, double *height) {
+    NSData *data = [NSData dataWithContentsOfFile:mainCamlPath];
+    if (!data) return NO;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (text.length == 0) return NO;
+    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"<CALayer\\b[^>]*\\bbounds=\"([^\"]+)\""
+                                                                            options:0
+                                                                              error:nil];
+    NSTextCheckingResult *match = [regex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
+    if (!match) return NO;
+    NSString *bounds = [text substringWithRange:[match rangeAtIndex:1]];
+    NSArray<NSString *> *raw = [bounds componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *part in raw) {
+        if (part.length) [parts addObject:part];
+    }
+    if (parts.count < 4) return NO;
+    double w = parts[2].doubleValue;
+    double h = parts[3].doubleValue;
+    if (w < 1.0 || h < 1.0 || w > 20000.0 || h > 20000.0) return NO;
+    if (width) *width = w;
+    if (height) *height = h;
+    return YES;
+}
+
+static NSDictionary *TMFullCAIndexPlist(double width, double height, BOOL hasAssetManifest) {
+    NSMutableDictionary *dict = [@{
+        @"documentHeight": @(height),
+        @"documentResizesToView": @NO,
+        @"documentWidth": @(width),
+        @"dynamicGuidesEnabled": @YES,
+        @"geometryFlipped": @NO,
+        @"guidesEnabled": @YES,
+        @"interactiveMouseEventsEnabled": @YES,
+        @"interactiveShowsCursor": @YES,
+        @"interactiveTouchEventsEnabled": @NO,
+        @"loopEnd": @0.0,
+        @"loopStart": @0.0,
+        @"loopingEnabled": @NO,
+        @"multitouchDisablesMouse": @NO,
+        @"multitouchEnabled": @NO,
+        @"presentationMouseEventsEnabled": @YES,
+        @"presentationShowsCursor": @YES,
+        @"presentationTouchEventsEnabled": @NO,
+        @"rootDocument": @"main.caml",
+        @"savesWindowFrame": @NO,
+        @"scalesToFitInPlayer": @YES,
+        @"showsTouches": @YES,
+        @"snappingEnabled": @YES,
+        @"timelineMarkers": @"[(null)]",
+        @"touchesColor": @"1 1 0 0.8",
+        @"unitsInPixelsInPlayer": @NO
+    } mutableCopy];
+    if (hasAssetManifest) dict[@"assetManifest"] = @"assetManifest.caml";
+    return dict;
+}
+
+static NSArray<NSString *> *TMNumericSubdirectories(NSString *dir) {
+    NSArray<NSString *> *raw = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *name in raw) {
+        if (!TMPathHasIntegerContent(name)) continue;
+        if (TMIsDirectory([dir stringByAppendingPathComponent:name])) [out addObject:name];
+    }
+    [out sortUsingSelector:@selector(compare:)];
+    return out;
+}
+
+static NSArray<NSString *> *TMWallpaperBundlesInContents(NSString *contentsDir) {
+    NSArray<NSString *> *raw = [NSFileManager.defaultManager contentsOfDirectoryAtPath:contentsDir error:nil];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *name in raw) {
+        if ([name hasPrefix:@"."] || ![name hasSuffix:@".wallpaper"]) continue;
+        NSString *path = [contentsDir stringByAppendingPathComponent:name];
+        if (TMIsDirectory(path)) [out addObject:path];
+    }
+    [out sortUsingSelector:@selector(compare:)];
+    return out;
 }
 
 @implementation TMStore
@@ -864,10 +1000,10 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 }
 
 /// Pocket Poster/Nugget-style rewrite: descriptor identifier (UTF-8 text),
-/// userInfo's wallpaperRepresentingIdentifier (integer), and Wallpaper.plist's
-/// top-level identifier (integer). suggestionMetadata, gallery UUIDs, asset
-/// filenames, content directories, and nested asset identifiers stay untouched
-/// so PosterBoard's provider can still resolve the descriptor and its assets.
+/// userInfo's wallpaperRepresentingIdentifier (NSString, added when missing),
+/// and Wallpaper.plist's top-level identifier (integer). Suggestion metadata,
+/// gallery UUIDs, asset filenames, content directories, and nested asset
+/// identifiers are handled by the collections normalizer below.
 - (BOOL)rewriteIdentifiersInFolder:(NSString *)folder newID:(NSString *)newID {
     NSString *oldID = [self numericDescriptorIDInFolder:folder];
     if (!oldID) return YES; // Symbolic identifiers (Mercury/Unity) stay untouched.
@@ -891,8 +1027,9 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             id plist = TMReadPlist(full);
             if (![plist isKindOfClass:NSDictionary.class]) continue;
             NSMutableDictionary *dict = [plist mutableCopy];
-            if (dict[@"wallpaperRepresentingIdentifier"] == nil) continue;
-            dict[@"wallpaperRepresentingIdentifier"] = numericID;
+            // WallpaperKit force-unwraps this key; a missing key traps, and
+            // stock descriptors keep it as a string.
+            dict[@"wallpaperRepresentingIdentifier"] = newID;
             if (!TMWriteBinaryPlistPreservingOwnership(dict, full)) ok = NO;
         } else if ([name isEqualToString:kMarkerWallpaper]) {
             id plist = TMReadPlist(full);
@@ -904,6 +1041,349 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         }
     }
     return ok;
+}
+
+#pragma mark - Collections descriptor normalization
+
+- (BOOL)ensureFullCAIndexInDirectory:(NSString *)caDir
+                  logicalScreenClass:(NSString *)logicalClass
+                             changed:(BOOL *)changed
+                               error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!TMIsDirectory(caDir)) return YES;
+    NSString *mainPath = [caDir stringByAppendingPathComponent:@"main.caml"];
+    if (![fm fileExistsAtPath:mainPath]) return YES;
+
+    NSString *indexPath = [caDir stringByAppendingPathComponent:@"index.xml"];
+    id existing = TMReadPlist(indexPath);
+    if ([existing isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = existing;
+        id w = dict[@"documentWidth"];
+        id h = dict[@"documentHeight"];
+        BOOL hasDims = [w isKindOfClass:NSNumber.class] && [w doubleValue] > 0 &&
+                       [h isKindOfClass:NSNumber.class] && [h doubleValue] > 0;
+        if (hasDims && dict[@"assetManifest"] != nil && dict[@"rootDocument"] != nil &&
+            dict[@"unitsInPixelsInPlayer"] != nil && dict[@"scalesToFitInPlayer"] != nil) {
+            return YES; // Already a complete index; leave working descriptors untouched.
+        }
+    }
+
+    double width = 0, height = 0;
+    if (!TMReadCARootBounds(mainPath, &width, &height)) {
+        if (!TMParseLogicalScreenClass(logicalClass, &width, &height)) return YES;
+    }
+    BOOL hasManifest = [fm fileExistsAtPath:[caDir stringByAppendingPathComponent:@"assetManifest.caml"]];
+    NSDictionary *full = TMFullCAIndexPlist(width, height, hasManifest);
+    NSError *serErr = nil;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:full
+                                                              format:NSPropertyListXMLFormat_v1_0
+                                                             options:0
+                                                               error:&serErr];
+    if (!data) {
+        if (error) *error = serErr ?: TMError(7001, @"Could not serialize index.xml for %@", caDir.lastPathComponent);
+        return NO;
+    }
+    if (!TMWriteDataPreservingOwnership(data, indexPath)) {
+        if (error) *error = TMError(7002, @"Could not write %@", indexPath.lastPathComponent);
+        return NO;
+    }
+    if (changed) *changed = YES;
+    return YES;
+}
+
+/// Repairs a managed Collections descriptor into the shape PosterBoard expects
+/// on iOS 18: string userInfo id, no template suggestion metadata / snapshots /
+/// foreign-device supplements, versions/1, classic LayeredAnimation content
+/// version, or a full legacy conversion of iOS 26 Marble/Lavender templates.
+- (BOOL)normalizeCollectionsDescriptorAtPath:(NSString *)folder
+                                 displayName:(NSString *)displayName
+                         fallbackScreenClass:(NSString *)fallbackScreenClass
+                                     changed:(BOOL *)changed
+                                       error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!TMIsDirectory(folder)) return YES;
+    NSString *descID = [self numericDescriptorIDInFolder:folder];
+    if (!descID) return YES; // Symbolic IDs (Mercury/Unity/Photos) are not ours to rewrite.
+
+    BOOL didChange = NO;
+
+    // Template-only sidecars: duplicate Gallery UUIDs and RuntimeSnapshot /
+    // homescreen supplements copied from another device poison Collections.
+    NSArray<NSString *> *relPaths = [[fm subpathsAtPath:folder] sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSUInteger scanned = 0;
+    for (NSString *rel in relPaths) {
+        if (++scanned > 30000) break;
+        NSString *full = [folder stringByAppendingPathComponent:rel];
+        NSString *name = full.lastPathComponent;
+        BOOL junk = [name isEqualToString:kMarkerSuggestion] ||
+                    [name isEqualToString:@"com.apple.posterkit.provider.contents.otherMetadata.plist"] ||
+                    [name isEqualToString:@".DS_Store"] ||
+                    ([name hasPrefix:@"RuntimeSnapshotMetadata-"] && [name hasSuffix:@".plist"]);
+        if (!junk) continue;
+        if ([fm removeItemAtPath:full error:nil]) didChange = YES;
+    }
+    NSString *macosx = [folder stringByAppendingPathComponent:@"__MACOSX"];
+    if ([fm fileExistsAtPath:macosx] && [fm removeItemAtPath:macosx error:nil]) didChange = YES;
+
+    NSString *versionsDir = [folder stringByAppendingPathComponent:@"versions"];
+    NSArray<NSString *> *versionNames = TMIsDirectory(versionsDir) ? TMNumericSubdirectories(versionsDir) : @[];
+    for (NSString *versionName in versionNames) {
+        NSString *supp = [[versionsDir stringByAppendingPathComponent:versionName] stringByAppendingPathComponent:@"supplements"];
+        if ([fm fileExistsAtPath:supp] && [fm removeItemAtPath:supp error:nil]) didChange = YES;
+    }
+
+    BOOL hasModernizableShape = NO;
+    for (NSString *versionName in TMNumericSubdirectories(versionsDir)) {
+        NSString *contents = [[versionsDir stringByAppendingPathComponent:versionName] stringByAppendingPathComponent:@"contents"];
+        for (NSString *bundle in TMWallpaperBundlesInContents(contents)) {
+            id plist = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+            if (![plist isKindOfClass:NSDictionary.class]) continue;
+            if (!TMIsStockLiveOrStillWallpaper(plist)) {
+                hasModernizableShape = YES;
+                break;
+            }
+        }
+        if (hasModernizableShape) break;
+    }
+
+    BOOL hasV0 = [versionNames containsObject:@"0"];
+    BOOL hasV1 = [versionNames containsObject:@"1"];
+    if (hasModernizableShape && hasV0 && !hasV1) {
+        NSString *src = [versionsDir stringByAppendingPathComponent:@"0"];
+        NSString *dst = [versionsDir stringByAppendingPathComponent:@"1"];
+        NSError *mvErr = nil;
+        if (![fm moveItemAtPath:src toPath:dst error:&mvErr]) {
+            if (error) *error = mvErr ?: TMError(7003, @"Could not promote versions/0 to versions/1 in %@", folder.lastPathComponent);
+            return NO;
+        }
+        didChange = YES;
+        NSLog(@"[tendiesd] normalized versions/0 -> versions/1 folder=%@", folder.lastPathComponent);
+    }
+
+    for (NSString *versionName in (TMIsDirectory(versionsDir) ? TMNumericSubdirectories(versionsDir) : @[])) {
+        NSString *versionDir = [versionsDir stringByAppendingPathComponent:versionName];
+        NSString *contentsDir = [versionDir stringByAppendingPathComponent:@"contents"];
+        if (!TMIsDirectory(contentsDir)) continue;
+
+        for (NSString *bundlePath in TMWallpaperBundlesInContents(contentsDir)) {
+            NSString *wpPath = [bundlePath stringByAppendingPathComponent:kMarkerWallpaper];
+            id plist = TMReadPlist(wpPath);
+            if (![plist isKindOfClass:NSDictionary.class]) continue;
+            NSMutableDictionary *wp = [plist mutableCopy];
+            BOOL stockFlat = TMIsStockLiveOrStillWallpaper(wp);
+            BOOL modern = !stockFlat && TMIsModernWallpaperShape(wp);
+            BOOL wpChanged = NO;
+            NSString *currentBundlePath = bundlePath;
+            NSString *newBundleName = nil;
+
+            if (modern) {
+                id assetsObj = wp[@"assets"];
+                NSMutableDictionary *assets = [assetsObj isKindOfClass:NSDictionary.class]
+                    ? [assetsObj mutableCopy] : [NSMutableDictionary dictionary];
+                id lockObj = assets[@"lockAndHome"];
+                if (![lockObj isKindOfClass:NSDictionary.class]) {
+                    for (id groupKey in assets) {
+                        if ([assets[groupKey] isKindOfClass:NSDictionary.class]) { lockObj = assets[groupKey]; break; }
+                    }
+                }
+                NSMutableDictionary *lock = [lockObj isKindOfClass:NSDictionary.class]
+                    ? [lockObj mutableCopy] : [NSMutableDictionary dictionary];
+                NSString *variantKey = nil;
+                if ([lock[@"default"] isKindOfClass:NSDictionary.class]) {
+                    variantKey = @"default";
+                } else {
+                    for (id key in lock) {
+                        if ([lock[key] isKindOfClass:NSDictionary.class]) { variantKey = key; break; }
+                    }
+                }
+                NSDictionary *variant = variantKey ? lock[variantKey] : nil;
+                if (!variant) {
+                    modern = NO;
+                } else {
+                    BOOL singleVariant = (lock.count == 1);
+                    NSString *caName = nil;
+                    id assetName = variant[@"assetFileName"];
+                    if ([assetName isKindOfClass:NSString.class] && TMIsSafeComponent(assetName) &&
+                        TMIsDirectory([currentBundlePath stringByAppendingPathComponent:assetName])) {
+                        caName = assetName;
+                    }
+                    if (!caName) {
+                        for (NSString *child in ([fm contentsOfDirectoryAtPath:currentBundlePath error:nil] ?: @[])) {
+                            if (![child hasSuffix:@".ca"]) continue;
+                            if (TMIsDirectory([currentBundlePath stringByAppendingPathComponent:child])) { caName = child; break; }
+                        }
+                    }
+                    NSString *logicalClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] &&
+                                             TMIsValidScreenClass(wp[@"logicalScreenClass"])
+                        ? wp[@"logicalScreenClass"] : (TMIsValidScreenClass(fallbackScreenClass) ? fallbackScreenClass : nil);
+                    NSString *assetId = TMNumericToken(variant[@"identifier"]) ?:
+                                        TMNumericToken(wp[@"identifier"]) ?: descID;
+                    NSString *newCAName = caName;
+                    if (caName && logicalClass && assetId) {
+                        NSString *bn = [NSString stringWithFormat:@"%@.Chip-%@.wallpaper", assetId, logicalClass];
+                        NSString *cn = [NSString stringWithFormat:@"%@.Chip_Background-%@.ca", assetId, logicalClass];
+                        if (TMIsSafeComponent(bn) && TMIsSafeComponent(cn)) {
+                            newBundleName = bn;
+                            newCAName = cn;
+                        }
+                    }
+                    if (caName && ![newCAName isEqualToString:caName]) {
+                        NSString *src = [currentBundlePath stringByAppendingPathComponent:caName];
+                        NSString *dst = [currentBundlePath stringByAppendingPathComponent:newCAName];
+                        if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
+                        NSError *mvErr = nil;
+                        if (![fm moveItemAtPath:src toPath:dst error:&mvErr]) {
+                            if (error) *error = mvErr ?: TMError(7004, @"Could not rename %@ in %@", caName, folder.lastPathComponent);
+                            return NO;
+                        }
+                        didChange = YES;
+                    }
+
+                    NSMutableDictionary *newVariant = [variant mutableCopy];
+                    [newVariant removeObjectForKey:@"assetFileName"];
+                    [newVariant removeObjectForKey:@"foregroundAnimationFileName"];
+                    [newVariant removeObjectForKey:@"foregroundAnimationFileNameKey"];
+                    [newVariant removeObjectForKey:@"floatingAnimationFileName"];
+                    [newVariant removeObjectForKey:@"floatingAnimationFileNameKey"];
+                    newVariant[@"type"] = @"LayeredAnimation";
+                    if (newCAName.length) newVariant[@"backgroundAnimationFileName"] = newCAName;
+                    if (newVariant[@"identifier"] == nil) newVariant[@"identifier"] = @(descID.longLongValue);
+                    if (singleVariant && displayName.length) newVariant[@"name"] = displayName;
+                    lock[variantKey] = newVariant;
+                    assets[@"lockAndHome"] = lock;
+                    wp[@"assets"] = assets;
+                    wp[@"version"] = @1;
+                    wp[@"contentVersion"] = @2.01;
+                    wp[@"family"] = @"Chip";
+                    if (wp[@"appearanceAware"] == nil) wp[@"appearanceAware"] = @YES;
+                    [wp removeObjectForKey:@"wantsDeviceMotion"];
+                    [wp removeObjectForKey:@"assetFileName"];
+                    if (displayName.length) wp[@"name"] = displayName;
+                    wpChanged = YES;
+                }
+            } else if (!stockFlat) {
+                if (displayName.length && ![wp[@"name"] isEqual:displayName]) {
+                    wp[@"name"] = displayName;
+                    wpChanged = YES;
+                }
+                if (displayName.length && [wp[@"assets"] isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *assets = [wp[@"assets"] mutableCopy];
+                    BOOL assetsChanged = NO;
+                    for (id groupKey in assets) {
+                        id groupObj = assets[groupKey];
+                        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+                        NSDictionary *group = groupObj;
+                        if (group.count != 1) continue;
+                        id variantKey = group.allKeys.firstObject;
+                        id variant = group[variantKey];
+                        if (![variant isKindOfClass:NSDictionary.class]) continue;
+                        if ([variant[@"name"] isEqual:displayName]) continue;
+                        NSMutableDictionary *newVariant = [variant mutableCopy];
+                        newVariant[@"name"] = displayName;
+                        NSMutableDictionary *newGroup = [group mutableCopy];
+                        newGroup[variantKey] = newVariant;
+                        assets[groupKey] = newGroup;
+                        assetsChanged = YES;
+                    }
+                    if (assetsChanged) {
+                        wp[@"assets"] = assets;
+                        wpChanged = YES;
+                    }
+                }
+                if ([versionName isEqualToString:@"1"] && wp[@"contentVersion"] == nil) {
+                    wp[@"contentVersion"] = @2.01;
+                    wpChanged = YES;
+                }
+            } else {
+                if (displayName.length && ![wp[@"name"] isEqual:displayName]) {
+                    wp[@"name"] = displayName;
+                    wpChanged = YES;
+                }
+            }
+
+            if (wpChanged) {
+                if (!TMWriteBinaryPlistPreservingOwnership(wp, wpPath)) {
+                    if (error) *error = TMError(7005, @"Could not write %@ in %@", kMarkerWallpaper, folder.lastPathComponent);
+                    return NO;
+                }
+                didChange = YES;
+            }
+
+            if (newBundleName.length && ![newBundleName isEqualToString:currentBundlePath.lastPathComponent]) {
+                NSString *dst = [contentsDir stringByAppendingPathComponent:newBundleName];
+                if ([fm fileExistsAtPath:dst]) [fm removeItemAtPath:dst error:nil];
+                NSError *mvErr = nil;
+                if (![fm moveItemAtPath:currentBundlePath toPath:dst error:&mvErr]) {
+                    if (error) *error = mvErr ?: TMError(7006, @"Could not rename wallpaper bundle in %@", folder.lastPathComponent);
+                    return NO;
+                }
+                currentBundlePath = dst;
+                didChange = YES;
+                NSLog(@"[tendiesd] converted modern template to LayeredAnimation folder=%@ bundle=%@",
+                      folder.lastPathComponent, newBundleName);
+            }
+
+            if (!stockFlat) {
+                NSString *logicalClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] &&
+                                         TMIsValidScreenClass(wp[@"logicalScreenClass"])
+                    ? wp[@"logicalScreenClass"] : (TMIsValidScreenClass(fallbackScreenClass) ? fallbackScreenClass : nil);
+                for (NSString *child in ([fm contentsOfDirectoryAtPath:currentBundlePath error:nil] ?: @[])) {
+                    if (![child hasSuffix:@".ca"]) continue;
+                    NSString *caDir = [currentBundlePath stringByAppendingPathComponent:child];
+                    if (!TMIsDirectory(caDir)) continue;
+                    BOOL caChanged = NO;
+                    NSError *caErr = nil;
+                    if (![self ensureFullCAIndexInDirectory:caDir logicalScreenClass:logicalClass
+                                                    changed:&caChanged error:&caErr]) {
+                        if (error) *error = caErr ?: TMError(7007, @"Could not repair %@ index.xml", child);
+                        return NO;
+                    }
+                    if (caChanged) didChange = YES;
+                }
+            }
+        }
+
+        // userInfo lives beside the wallpaper bundle(s) for each version.
+        NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contentsDir);
+        NSString *userInfoPath = [contentsDir stringByAppendingPathComponent:kMarkerUserInfo];
+        id uiObj = TMReadPlist(userInfoPath);
+        NSMutableDictionary *ui = [uiObj isKindOfClass:NSDictionary.class] ? [uiObj mutableCopy] : nil;
+        BOOL uiChanged = NO;
+        if (!ui && bundles.count > 0) {
+            ui = [NSMutableDictionary dictionary];
+            ui[@"posterEnvironmentOverrides"] = [@"{}" dataUsingEncoding:NSUTF8StringEncoding];
+            uiChanged = YES;
+            didChange = YES;
+        }
+        if (ui) {
+            id existingID = ui[@"wallpaperRepresentingIdentifier"];
+            if (![existingID isKindOfClass:NSString.class] || ![existingID isEqualToString:descID]) {
+                ui[@"wallpaperRepresentingIdentifier"] = descID;
+                uiChanged = YES;
+            }
+            if (bundles.count == 1) {
+                NSString *bundleName = bundles.firstObject.lastPathComponent;
+                if (![ui[@"wallpaperRepresentingFileName"] isEqual:bundleName]) {
+                    ui[@"wallpaperRepresentingFileName"] = bundleName;
+                    uiChanged = YES;
+                }
+            }
+            if (uiChanged) {
+                if (!TMWriteBinaryPlistPreservingOwnership(ui, userInfoPath)) {
+                    if (error) *error = TMError(7008, @"Could not write userInfo in %@", folder.lastPathComponent);
+                    return NO;
+                }
+                uid_t uid; gid_t gid;
+                TMGetOwner(folder, &uid, &gid);
+                chown(userInfoPath.fileSystemRepresentation, uid, gid);
+                chmod(userInfoPath.fileSystemRepresentation, 0644);
+                didChange = YES;
+            }
+        }
+    }
+
+    if (changed) *changed = didChange;
+    return YES;
 }
 
 - (NSMutableSet<NSString *> *)collectDescriptorIdentifiersInExtensionsRoot:(NSString *)extRoot {
@@ -951,8 +1431,11 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
 /// schema 4. Then every install is adapted to the device's logical screen
 /// class (`414w-896h@2x~iphone` etc.) and marked schema 5. Schema 6 moves
 /// Collections-shaped descriptors that landed in Photos into Collections.
-/// Any failure leaves the schema at the last completed stage so the next
-/// request retries.
+/// Schema 7 normalizes every managed Collections descriptor (string userInfo
+/// id, versions/1, classic LayeredAnimation content version, full CA index,
+/// no template suggestion metadata/snapshots/supplements, Marble/Lavender
+/// template conversion). Any failure leaves the schema at the last completed
+/// stage so the next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
     NSInteger schema = [self manifestSchemaVersion];
     if (schema >= kCurrentManifestSchema) return;
@@ -1142,14 +1625,67 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
         if (deviceModel.length) record[@"deviceModel"] = deviceModel;
         [updatedManifest addObject:record];
     }
+    NSUInteger normalized = 0;
+    BOOL normalizeFailed = NO;
+    if (schema < 7) {
+        for (NSUInteger i = 0; i < updatedManifest.count; i++) {
+            id obj = updatedManifest[i];
+            if (![obj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *record = obj;
+            NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+            NSString *recordName = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : nil;
+            for (id entryObj in entries) {
+                if (![entryObj isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *entry = entryObj;
+                NSString *ext = entry[@"extension"];
+                NSString *folder = entry[@"folder"];
+                if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+                if (![ext isEqualToString:kExtCollections] && ![ext isEqualToString:kExtCollectionsModern]) continue;
+                if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+                NSString *path = [[[extRoot stringByAppendingPathComponent:ext]
+                                   stringByAppendingPathComponent:@"descriptors"]
+                                  stringByAppendingPathComponent:folder];
+                if (!TMPathInside(path, [[extRoot stringByAppendingPathComponent:ext]
+                                          stringByAppendingPathComponent:@"descriptors"])) continue;
+                if (!TMIsDirectory(path)) continue;
+                BOOL didChange = NO;
+                NSError *normErr = nil;
+                if (![self normalizeCollectionsDescriptorAtPath:path
+                                                     displayName:recordName ?: @"Wallpaper"
+                                             fallbackScreenClass:screenClass
+                                                         changed:&didChange
+                                                           error:&normErr]) {
+                    NSLog(@"[tendiesd] Collections normalization failed ext=%@ folder=%@ error=%@",
+                          ext, folder, TMExtractErrorMessage(normErr));
+                    normalizeFailed = YES;
+                    continue;
+                }
+                if (didChange) {
+                    normalized++;
+                    posterBoardDirty = YES;
+                    NSLog(@"[tendiesd] normalized Collections descriptor ext=%@ folder=%@ name=%@",
+                          ext, folder, recordName ?: @"?");
+                }
+            }
+        }
+        if (normalizeFailed) {
+            if (![self saveManifest:updatedManifest version:6]) {
+                NSLog(@"[tendiesd] could not save intermediate schema 6 manifest");
+            }
+            NSLog(@"[tendiesd] Collections normalization incomplete; keeping manifest schema at 6 for retry (normalized=%lu)",
+                  (unsigned long)normalized);
+            if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+            return;
+        }
+    }
     if (![self saveManifest:updatedManifest version:kCurrentManifestSchema]) {
         NSLog(@"[tendiesd] migration could not save schema %ld manifest", (long)kCurrentManifestSchema);
         if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
         return;
     }
-    NSLog(@"[tendiesd] migration complete schema=%ld target=%@ model=%@ adapted=%lu retargeted=%lu",
-          (long)kCurrentManifestSchema, screenClass, deviceModel ?: @"?", (unsigned long)adapted, (unsigned long)retargeted);
-    if (posterBoardDirty || adapted > 0 || retargeted > 0) {
+    NSLog(@"[tendiesd] migration complete schema=%ld target=%@ model=%@ adapted=%lu retargeted=%lu normalized=%lu",
+          (long)kCurrentManifestSchema, screenClass, deviceModel ?: @"?", (unsigned long)adapted, (unsigned long)retargeted, (unsigned long)normalized);
+    if (posterBoardDirty || adapted > 0 || retargeted > 0 || normalized > 0) {
         [self reloadPosterBoardForContainer:container];
     }
 }
@@ -1265,10 +1801,33 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     }
 }
 
+- (NSUInteger)clearGalleryCacheInContainer:(NSString *)container {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *store = [container stringByAppendingPathComponent:@"Library/Application Support/PRBPosterExtensionDataStore"];
+    if (!TMIsDirectory(store)) return 0;
+    NSMutableArray<NSString *> *caches = [NSMutableArray array];
+    NSString *rootCache = [store stringByAppendingPathComponent:@"GalleryCache"];
+    if (TMIsDirectory(rootCache)) [caches addObject:rootCache];
+    for (NSString *name in TMNumericSubdirectories(store)) {
+        NSString *cache = [[store stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"GalleryCache"];
+        if (TMIsDirectory(cache)) [caches addObject:cache];
+    }
+    NSUInteger removed = 0;
+    for (NSString *cache in caches) {
+        NSArray<NSString *> *children = [fm contentsOfDirectoryAtPath:cache error:nil] ?: @[];
+        for (NSString *child in children) {
+            if ([fm removeItemAtPath:[cache stringByAppendingPathComponent:child] error:nil]) removed++;
+        }
+    }
+    return removed;
+}
+
 - (int)reloadPosterBoardForContainer:(NSString *)container {
     [self updatePosterBoardPreferencesForContainer:container];
     int killed = TMKillProcessesNamed(@"PosterBoard");
-    NSLog(@"[tendiesd] PosterBoard prefs refreshed; killed %d PosterBoard process(es)", killed);
+    NSUInteger cleared = [self clearGalleryCacheInContainer:container];
+    NSLog(@"[tendiesd] PosterBoard prefs refreshed; killed %d PosterBoard process(es); cleared %lu GalleryCache item(s)",
+          killed, (unsigned long)cleared);
     return killed;
 }
 
@@ -1802,6 +2361,23 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
         if (![self rewriteIdentifiersInFolder:sourceFolder newID:newID ?: @""]) {
             [failures addObject:[NSString stringWithFormat:@"Could not assign a unique identifier to descriptor %@.", sourceFolder.lastPathComponent]];
             continue;
+        }
+        if ([ext isEqualToString:kExtCollections] || [ext isEqualToString:kExtCollectionsModern]) {
+            BOOL normalized = NO;
+            NSError *normErr = nil;
+            if (![self normalizeCollectionsDescriptorAtPath:sourceFolder
+                                                 displayName:displayName
+                                         fallbackScreenClass:screenClass
+                                                     changed:&normalized
+                                                       error:&normErr]) {
+                [failures addObject:[NSString stringWithFormat:@"Could not normalize Collections descriptor %@: %@",
+                                     sourceFolder.lastPathComponent, TMExtractErrorMessage(normErr)]];
+                continue;
+            }
+            if (normalized) {
+                NSLog(@"[tendiesd] normalized Collections descriptor folder=%@ name=%@",
+                      sourceFolder.lastPathComponent, displayName);
+            }
         }
 
         NSString *folderName = TMNewUUID();

@@ -813,7 +813,7 @@ static NSString *TMValidatedPasteURL(NSString *body, NSString *expectedHost) {
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     config.timeoutIntervalForRequest = 30;
     config.timeoutIntervalForResource = 60;
-    config.HTTPAdditionalHeaders = @{ @"User-Agent": @"TendiesManager/1.4.8" };
+    config.HTTPAdditionalHeaders = @{ @"User-Agent": @"TendiesManager/1.4.9" };
     NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
