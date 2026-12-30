@@ -130,7 +130,7 @@
 - (void)loadPreview {
     if (!self.wallpaper.previewURL) return;
     __weak typeof(self) weakSelf = self;
-    self.previewTask = [[TMImageCache sharedCache] loadPreviewAtURL:self.wallpaper.previewURL
+    self.previewTask = [[TMImageCache sharedCache] loadAnimatedPreviewAtURL:self.wallpaper.previewURL
                                                           progress:^(TMAnimatedImage *partial) {
         TMWallpaperDetailViewController *strongSelf = weakSelf;
         if (!strongSelf || strongSelf.previewView.animationImages.count > 0) return;

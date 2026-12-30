@@ -3,6 +3,7 @@
 
 static const CGFloat kPreviewMaxPixel = 360.0;
 static const NSUInteger kPreviewMaxFrames = 18;
+static const NSUInteger kDetailMaxFrames = 24;
 
 @implementation TMAnimatedImage
 
@@ -53,8 +54,8 @@ static UIImage *TMDecodeFrame(CGImageSourceRef source, size_t index, CGFloat max
     return image;
 }
 
-static TMAnimatedImage *TMDecodePreviewData(NSData *data, BOOL animate) {
-    if (data.length == 0) return nil;
+static TMAnimatedImage *TMDecodePreviewData(NSData *data, BOOL animate, NSUInteger maxFrames) {
+    if (data.length == 0 || maxFrames == 0) return nil;
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
     if (!source) return nil;
 
@@ -70,8 +71,8 @@ static TMAnimatedImage *TMDecodePreviewData(NSData *data, BOOL animate) {
         return result;
     }
 
-    NSUInteger stride = count > kPreviewMaxFrames
-        ? (NSUInteger)((count + kPreviewMaxFrames - 1) / kPreviewMaxFrames) : 1;
+    NSUInteger stride = count > maxFrames
+        ? (NSUInteger)((count + maxFrames - 1) / maxFrames) : 1;
     NSMutableArray<UIImage *> *frames = [NSMutableArray array];
     NSTimeInterval totalDelay = 0;
     for (size_t i = 0; i < count; i += stride) {
@@ -169,7 +170,7 @@ static NSURL *TMProxyURL(NSURL *rawURL, NSString *options) {
             }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 @autoreleasepool {
-                    TMAnimatedImage *image = TMDecodePreviewData(data, animate);
+                    TMAnimatedImage *image = TMDecodePreviewData(data, animate, animate ? kPreviewMaxFrames : 1);
                     dispatch_async(dispatch_get_main_queue(), ^{
                         if (!loadTask.cancelled) deliver(image);
                     });
@@ -221,7 +222,7 @@ static NSURL *TMProxyURL(NSURL *rawURL, NSString *options) {
                 }
                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                     @autoreleasepool {
-                        TMAnimatedImage *image = TMDecodePreviewData(data, isGIF);
+                        TMAnimatedImage *image = TMDecodePreviewData(data, isGIF, isGIF ? kPreviewMaxFrames : 1);
                         dispatch_async(dispatch_get_main_queue(), ^{ deliverFinal(image); });
                     }
                 });
@@ -273,6 +274,87 @@ static NSURL *TMProxyURL(NSURL *rawURL, NSString *options) {
             }
         }
     }];
+    return loadTask;
+}
+
+- (id<TMImageLoadTask>)loadAnimatedPreviewAtURL:(NSURL *)url
+                                       progress:(void (^)(TMAnimatedImage *_Nullable))progress
+                                     completion:(void (^)(TMAnimatedImage *_Nullable))completion {
+    if (!url) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil); });
+        return nil;
+    }
+    // Separate key from the grid preview: the proxy returns a flattened single
+    // frame, and caching that under the raw URL would hide the animation here.
+    NSString *key = [url.absoluteString stringByAppendingString:@"#animated"];
+    TMAnimatedImage *cached = [self.memory objectForKey:key];
+    if (cached) {
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
+        return nil;
+    }
+
+    TMImageLoadTask *loadTask = [[TMImageLoadTask alloc] init];
+    BOOL isGIF = [url.pathExtension.lowercaseString isEqualToString:@"gif"];
+
+    __weak typeof(self) weakSelf = self;
+    void (^deliverFinal)(TMAnimatedImage *) = ^(TMAnimatedImage *image) {
+        TMImageCache *strongSelf = weakSelf;
+        if (!strongSelf || loadTask.cancelled || loadTask.finalDelivered) return;
+        loadTask.finalDelivered = YES;
+        if (image) {
+            [strongSelf.memory setObject:image forKey:key cost:image.memoryCost];
+        }
+        completion(image);
+    };
+
+    if (!isGIF) {
+        [self fetchURL:url animate:NO loadTask:loadTask isStaticLeg:YES onDeliver:^(TMAnimatedImage *image) {
+            deliverFinal(image);
+        }];
+        return loadTask;
+    }
+
+    NSURL *staticURL = TMProxyURL(url, @"w=360&output=jpg&q=72");
+    if (staticURL) {
+        [self fetchURL:staticURL animate:NO loadTask:loadTask isStaticLeg:YES onDeliver:^(TMAnimatedImage *image) {
+            if (image) {
+                loadTask.staticImage = image;
+                if (!loadTask.finalDelivered && progress) progress(image);
+            }
+        }];
+    }
+
+    // Full GIF from the original source preserves every frame. The proxy's
+    // output=gif (without n) emits only the first frame; n=-1 balloons to the
+    // original 1-5 MB size and takes several seconds server-side.
+    NSURLSessionDataTask *rawTask =
+        [self.session dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            if (error.code == NSURLErrorCancelled) return;
+            BOOL ok = !error && data.length > 0 &&
+                (![response isKindOfClass:NSHTTPURLResponse.class] ||
+                 ((NSHTTPURLResponse *)response).statusCode == 200);
+            if (!ok) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (loadTask.cancelled) return;
+                    if (loadTask.staticImage) deliverFinal(loadTask.staticImage);
+                    else deliverFinal(nil);
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                @autoreleasepool {
+                    TMAnimatedImage *image = TMDecodePreviewData(data, YES, kDetailMaxFrames);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (loadTask.cancelled) return;
+                        if (image.frames.count > 0) deliverFinal(image);
+                        else if (loadTask.staticImage) deliverFinal(loadTask.staticImage);
+                        else deliverFinal(image);
+                    });
+                }
+            });
+        }];
+    loadTask.animTask = rawTask;
+    [rawTask resume];
     return loadTask;
 }
 
