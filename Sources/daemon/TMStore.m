@@ -5,7 +5,7 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.0.1";
+NSString *const TMDaemonVersion = @"1.0.2";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -479,10 +479,20 @@ static NSString *TMExtractErrorMessage(NSError *error) {
         return @{ @"ok": @NO, @"error": @"Missing file path." };
     }
     NSString *path = inputPath.stringByStandardizingPath;
-    BOOL allowedLocation = [path hasPrefix:@"/var/mobile/"] || [path hasPrefix:@"/private/var/mobile/"] ||
-                           [path hasPrefix:@"/tmp/"] || [path hasPrefix:@"/private/tmp/"];
+    NSArray<NSString *> *allowedPrefixes = @[
+        @"/var/mobile/", @"/private/var/mobile/",
+        @"/var/tmp/", @"/private/var/tmp/",
+        @"/tmp/", @"/private/tmp/",
+        @"/var/jb/", @"/private/var/jb/",
+        @"/var/folders/", @"/private/var/folders/"
+    ];
+    BOOL allowedLocation = NO;
+    for (NSString *prefix in allowedPrefixes) {
+        if ([path hasPrefix:prefix]) { allowedLocation = YES; break; }
+    }
     if (!allowedLocation) {
-        return @{ @"ok": @NO, @"error": @"The selected file is outside the allowed import locations." };
+        NSLog(@"[tendiesd] rejected import path %@ (from %@)", path, inputPath);
+        return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"The selected file is outside the allowed import locations: %@", path] };
     }
     struct stat st;
     if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
