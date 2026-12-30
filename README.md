@@ -21,9 +21,9 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 ## Use
 
 1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly.
-2. The daemon unpacks it, copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist), and re-keys the descriptor with a same-length identifier while preserving the pack's asset filenames and directories.
-3. Tap **Respring** in the install alert (or run it from the `…` menu) to refresh the wallpaper picker. The wallpaper appears under Collections.
-4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Remove All Installed, Refresh Collections (non-destructive; calls `IPSettingsUtilities -setLanguage:`), and Respring.
+2. The daemon unpacks it, copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist), and re-keys it with a fresh five-digit identifier — `descriptor.identifier`, `userInfo.wallpaperRepresentingIdentifier`, and `Wallpaper.plist`'s top-level `identifier` — leaving suggestion metadata, gallery UUIDs, filenames, and content directories untouched.
+3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard. The app also calls `IPSettingsUtilities -setLanguage:` so Collections rebuilds. Wait a few minutes under **Add New Wallpaper → Collections**; if a wallpaper still does not appear, tap **Refresh Collections** in the `…` menu or reboot.
+4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Diagnostics (daemon version, manifest schema, PosterBoard container, descriptor counts/IDs per extension, manifest/live/missing counts, pref flags), Remove All Installed, Refresh Collections, and Respring. Schema 4 migration repairs older 1.4.x installs automatically.
 
 ## Files on device
 

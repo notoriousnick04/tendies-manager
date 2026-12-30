@@ -5,13 +5,14 @@
 #import <unistd.h>
 #import <time.h>
 
-NSString *const TMDaemonVersion = @"1.4.4";
+NSString *const TMDaemonVersion = @"1.4.5";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
+static const NSInteger kCurrentManifestSchema = 4;
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
 static NSString *const kExtCollectionsModern = @"com.apple.Posters.CollectionsPosterApp";
@@ -189,7 +190,7 @@ static NSString *TMExtractErrorMessage(NSError *error) {
 
 - (NSInteger)manifestSchemaVersion {
     NSData *data = [NSData dataWithContentsOfFile:self.manifestPath];
-    if (!data) return 3;
+    if (!data) return kCurrentManifestSchema;
     id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![root isKindOfClass:NSDictionary.class]) return 1;
     id version = ((NSDictionary *)root)[@"version"];
@@ -198,7 +199,7 @@ static NSString *TMExtractErrorMessage(NSError *error) {
 }
 
 - (BOOL)saveManifest:(NSArray *)items {
-    NSDictionary *root = @{ @"version": @3, @"items": items };
+    NSDictionary *root = @{ @"version": @(kCurrentManifestSchema), @"items": items };
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
@@ -349,35 +350,6 @@ static NSString *TMNumericToken(id value) {
     return s;
 }
 
-/// Property list decoding surfaces NSKeyedArchiver object references as
-/// private NSKeyedArchiverUID instances; read their referenced $objects index
-/// without unarchiving (the archived classes are not available to the daemon).
-static NSUInteger TMArchiveUIDValue(id value) {
-    if ([value isKindOfClass:NSNumber.class]) return [(NSNumber *)value unsignedIntegerValue];
-    NSString *className = NSStringFromClass([value class]);
-    if (![className containsString:@"KeyedArchiverUID"]) return NSNotFound;
-    SEL sel = NSSelectorFromString(@"value");
-    if (![value respondsToSelector:sel]) return NSNotFound;
-    NSMethodSignature *sig = [value methodSignatureForSelector:sel];
-    if (!sig || sig.methodReturnLength == 0 || sig.methodReturnLength > sizeof(uint64_t)) return NSNotFound;
-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-    inv.target = value;
-    inv.selector = sel;
-    [inv invoke];
-    uint64_t result = 0;
-    [inv getReturnValue:&result];
-    return (NSUInteger)result;
-}
-
-static NSString *TMResolveArchiveString(id value, NSArray *objects) {
-    if ([value isKindOfClass:NSString.class]) return value;
-    NSUInteger idx = TMArchiveUIDValue(value);
-    if (idx != NSNotFound && idx < objects.count && [objects[idx] isKindOfClass:NSString.class]) {
-        return objects[idx];
-    }
-    return nil;
-}
-
 static BOOL TMWriteDataPreservingOwnership(NSData *data, NSString *path) {
     struct stat st;
     BOOL existed = stat(path.fileSystemRepresentation, &st) == 0;
@@ -402,83 +374,6 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
     return TMWriteDataPreservingOwnership(data, path);
 }
 
-/// Same-length byte substitution keeps every binary plist offset valid, so a
-/// keyed archive carrying NSKeyedArchiverUID references is never re-serialized.
-static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSString *newString) {
-    if (!data || oldString.length == 0 || newString.length == 0) return data;
-    if (![oldString canBeConvertedToEncoding:NSASCIIStringEncoding]) return data;
-    if (![newString canBeConvertedToEncoding:NSASCIIStringEncoding]) return data;
-    NSData *oldBytes = [oldString dataUsingEncoding:NSASCIIStringEncoding];
-    NSData *newBytes = [newString dataUsingEncoding:NSASCIIStringEncoding];
-    if (oldBytes.length == 0 || oldBytes.length != newBytes.length) return nil;
-    NSMutableData *out = [data mutableCopy];
-    const uint8_t *src = data.bytes;
-    const uint8_t *needle = oldBytes.bytes;
-    const uint8_t *replacement = newBytes.bytes;
-    NSUInteger needleLen = oldBytes.length;
-    NSUInteger count = data.length;
-    NSUInteger matches = 0;
-    for (NSUInteger i = 0; i + needleLen <= count; i++) {
-        if (memcmp(src + i, needle, needleLen) == 0) {
-            memcpy((uint8_t *)out.mutableBytes + i, replacement, needleLen);
-            matches++;
-            i += needleLen - 1;
-        }
-    }
-    return matches > 0 ? out : data;
-}
-
-- (void)rewriteSuggestionMetadataAtPath:(NSString *)path
-                        oldDescriptorID:(NSString *)oldID
-                                  newID:(NSString *)newID
-                                newUUID:(NSString *)newUUID {
-    NSData *data = [NSData dataWithContentsOfFile:path];
-    if (!data) return;
-    id plist = TMReadPlist(path);
-    NSString *oldDescriptorString = nil;
-    NSString *oldGalleryUUID = nil;
-    if ([plist isKindOfClass:NSDictionary.class]) {
-        id objectsObj = ((NSDictionary *)plist)[@"$objects"];
-        if ([objectsObj isKindOfClass:NSArray.class]) {
-            NSArray *objects = objectsObj;
-            NSString *oldPrefix = [oldID stringByAppendingString:@"."];
-            for (id obj in objects) {
-                if (![obj isKindOfClass:NSDictionary.class]) continue;
-                NSDictionary *dict = obj;
-                if (dict[@"descriptorIdentifier"] == nil) continue;
-                NSString *desc = TMResolveArchiveString(dict[@"descriptorIdentifier"], objects);
-                if (desc && ([desc isEqualToString:oldID] || [desc hasPrefix:oldPrefix])) {
-                    oldDescriptorString = desc;
-                }
-                NSString *ident = TMResolveArchiveString(dict[@"identifier"], objects);
-                if (ident.length == 36 && [ident rangeOfString:@"-"].location != NSNotFound) {
-                    oldGalleryUUID = ident;
-                }
-            }
-        }
-    }
-
-    NSData *updated = data;
-    if (oldDescriptorString.length > 0 && [oldDescriptorString hasPrefix:oldID]) {
-        NSString *newDescriptorString = [newID stringByAppendingString:
-                                         [oldDescriptorString substringFromIndex:oldID.length]];
-        NSData *next = TMDataReplacingExactString(updated, oldDescriptorString, newDescriptorString);
-        if (next) updated = next;
-    } else {
-        NSData *next = TMDataReplacingExactString(updated, oldID, newID);
-        if (next) updated = next;
-    }
-    if (oldGalleryUUID.length == 36 && newUUID.length == oldGalleryUUID.length) {
-        BOOL lower = [oldGalleryUUID isEqualToString:oldGalleryUUID.lowercaseString];
-        NSString *replacement = lower ? newUUID.lowercaseString : newUUID;
-        NSData *next = TMDataReplacingExactString(updated, oldGalleryUUID, replacement);
-        if (next) updated = next;
-    }
-    if (updated != data && updated.length == data.length) {
-        TMWriteDataPreservingOwnership(updated, path);
-    }
-}
-
 - (NSString *)numericDescriptorIDInFolder:(NSString *)folder {
     NSString *descPath = [folder stringByAppendingPathComponent:kMarkerDescriptorID];
     NSString *raw = [NSString stringWithContentsOfFile:descPath encoding:NSUTF8StringEncoding error:nil];
@@ -488,19 +383,15 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
     return trimmed;
 }
 
-/// Pocket Poster-style minimal rewrite: descriptor identifier, userInfo's
-/// representing identifier, Wallpaper.plist's top-level identifier, and a
-/// same-length raw patch of the suggestion metadata. Asset filenames and
-/// directory names stay exactly as shipped so PosterKit can still resolve them.
-- (BOOL)rewriteIdentifiersInFolder:(NSString *)folder
-                             newID:(NSString *)newID
-                           newUUID:(NSString *)newUUID {
+/// Pocket Poster/Nugget-style rewrite: descriptor identifier (UTF-8 text),
+/// userInfo's wallpaperRepresentingIdentifier (integer), and Wallpaper.plist's
+/// top-level identifier (integer). suggestionMetadata, gallery UUIDs, asset
+/// filenames, content directories, and nested asset identifiers stay untouched
+/// so PosterBoard's provider can still resolve the descriptor and its assets.
+- (BOOL)rewriteIdentifiersInFolder:(NSString *)folder newID:(NSString *)newID {
     NSString *oldID = [self numericDescriptorIDInFolder:folder];
-    if (!oldID || newID.length == 0) return YES; // Symbolic identifiers (Mercury/Unity) stay untouched.
-    if (oldID.length != newID.length) {
-        NSLog(@"[tendiesd] refusing %@ rewrite %@ -> %@ (length must match)", kMarkerDescriptorID, oldID, newID);
-        return NO;
-    }
+    if (!oldID) return YES; // Symbolic identifiers (Mercury/Unity) stay untouched.
+    if (newID.length == 0 || !TMPathHasIntegerContent(newID)) return NO;
 
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *descPath = [folder stringByAppendingPathComponent:kMarkerDescriptorID];
@@ -509,6 +400,7 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
         return NO;
     }
 
+    NSNumber *numericID = @(newID.longLongValue);
     BOOL ok = YES;
     NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:folder];
     for (NSString *rel in enumerator) {
@@ -519,25 +411,16 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
             id plist = TMReadPlist(full);
             if (![plist isKindOfClass:NSDictionary.class]) continue;
             NSMutableDictionary *dict = [plist mutableCopy];
-            id existing = dict[@"wallpaperRepresentingIdentifier"];
-            if (existing == nil) continue;
-            dict[@"wallpaperRepresentingIdentifier"] = [existing isKindOfClass:NSNumber.class]
-                ? @(newID.longLongValue) : newID;
+            if (dict[@"wallpaperRepresentingIdentifier"] == nil) continue;
+            dict[@"wallpaperRepresentingIdentifier"] = numericID;
             if (!TMWriteBinaryPlistPreservingOwnership(dict, full)) ok = NO;
         } else if ([name isEqualToString:kMarkerWallpaper]) {
             id plist = TMReadPlist(full);
             if (![plist isKindOfClass:NSDictionary.class]) continue;
             NSMutableDictionary *dict = [plist mutableCopy];
-            id existing = dict[@"identifier"];
-            if (existing == nil) continue;
-            dict[@"identifier"] = [existing isKindOfClass:NSNumber.class]
-                ? @(newID.longLongValue) : newID;
+            if (dict[@"identifier"] == nil) continue;
+            dict[@"identifier"] = numericID;
             if (!TMWriteBinaryPlistPreservingOwnership(dict, full)) ok = NO;
-        } else if ([name isEqualToString:kMarkerSuggestion]) {
-            [self rewriteSuggestionMetadataAtPath:full
-                                  oldDescriptorID:oldID
-                                            newID:newID
-                                          newUUID:newUUID];
         }
     }
     return ok;
@@ -565,16 +448,18 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
     return ids;
 }
 
-/// Same digit count as the source identifier keeps suggestion metadata
-/// patches length-preserving, which keeps its binary plist offsets valid.
-- (NSString *)freshNumericIDWithLength:(NSUInteger)length avoiding:(NSSet<NSString *> *)usedIDs {
-    if (length == 0 || length > 18) return nil;
-    for (int attempt = 0; attempt < 10000; attempt++) {
-        NSMutableString *candidate = [NSMutableString stringWithCapacity:length];
-        [candidate appendFormat:@"%u", 1 + arc4random_uniform(9)];
-        for (NSUInteger i = 1; i < length; i++) {
-            [candidate appendFormat:@"%u", arc4random_uniform(10)];
-        }
+/// Five-digit identifier in 10000..99999, matching Pocket Poster/Nugget, never
+/// colliding with any numeric descriptor ID already on the device.
+- (NSString *)freshDescriptorIDAvoiding:(NSSet<NSString *> *)usedIDs {
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        uint32_t value = 10000u + arc4random_uniform(90000u);
+        NSString *candidate = [NSString stringWithFormat:@"%u", value];
+        if (![usedIDs containsObject:candidate]) return candidate;
+    }
+    uint32_t start = arc4random_uniform(90000u);
+    for (uint32_t i = 0; i < 90000u; i++) {
+        uint32_t value = 10000u + (start + i) % 90000u;
+        NSString *candidate = [NSString stringWithFormat:@"%u", value];
         if (![usedIDs containsObject:candidate]) return candidate;
     }
     return nil;
@@ -582,13 +467,13 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
 
 #pragma mark - Legacy manifest migration
 
-/// Schema v1/v2 installs reused CAPlayground's shared descriptor IDs and
-/// suggestion UUIDs, and v2 additionally renamed pack files. Re-keys every
-/// managed descriptor copy once with the minimal same-length rewrite so the
-/// manifest reaches schema 3; if any write fails the manifest version stays
-/// put so the next request retries.
+/// Schema v1-v3 installs may carry stale/rewritten suggestion metadata, reused
+/// CAPlayground IDs, or renamed asset directories. Re-key every managed
+/// descriptor folder once with the Pocket Poster rewrite and leave
+/// suggestionMetadata/filenames alone, then mark schema 4. If any write fails
+/// the manifest version stays put so the next request retries.
 - (void)migrateLegacyInstallsIfNeeded {
-    if ([self manifestSchemaVersion] >= 3) return;
+    if ([self manifestSchemaVersion] >= kCurrentManifestSchema) return;
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
     if (!container) return;
@@ -615,7 +500,7 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
                 paths = [NSMutableArray array];
                 groups[folder] = paths;
             }
-            [paths addObject:path];
+            if (![paths containsObject:path]) [paths addObject:path];
         }
     }
 
@@ -625,17 +510,15 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
         NSArray<NSString *> *paths = groups[folder];
         NSString *oldID = paths.count ? [self numericDescriptorIDInFolder:paths.firstObject] : nil;
         if (!oldID) continue; // Symbolic descriptor identifiers are not rewritten.
-        NSString *newID = [self freshNumericIDWithLength:oldID.length avoiding:usedIDs];
+        NSString *newID = [self freshDescriptorIDAvoiding:usedIDs];
         if (!newID) {
-            NSLog(@"[tendiesd] migration could not find a free %lu-digit identifier for %@",
-                  (unsigned long)oldID.length, folder);
+            NSLog(@"[tendiesd] migration could not find a free 5-digit identifier for %@", folder);
             failed = YES;
             continue;
         }
         [usedIDs addObject:newID];
-        NSString *newUUID = TMNewUUID();
         for (NSString *path in paths) {
-            if ([self rewriteIdentifiersInFolder:path newID:newID newUUID:newUUID]) {
+            if ([self rewriteIdentifiersInFolder:path newID:newID]) {
                 rewritten++;
             } else {
                 NSLog(@"[tendiesd] migration rewrite failed for %@", path);
@@ -654,7 +537,7 @@ static NSData *TMDataReplacingExactString(NSData *data, NSString *oldString, NSS
         return;
     }
     if (rewritten > 0) {
-        [self updatePosterBoardPreferencesForContainer:container];
+        [self reloadPosterBoardForContainer:container];
     }
 }
 
@@ -713,25 +596,11 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     return merged;
 }
 
-/// Writes only PosterBoard's container-scoped unprotected defaults and merges
-/// the extension arrays with whatever PosterBoard already persisted. The
-/// global cfprefsd store is left alone so an in-flight cache flush cannot
-/// clobber unrelated keys.
-- (void)updatePosterBoardPreferencesForContainer:(NSString *)container {
-    NSArray<NSString *> *containerIDs = @[
-        kExtCollectionsModern, kExtCollections, kExtMercury, kExtMercuryModern, kExtPhotos
-    ];
-    NSArray<NSString *> *completedMigrations = @[
-        @"com.apple.Posters.UnityPosterApp.ExtragalacticPoster",
-        @"com.apple.Posters.WeatherPosterApp.WeatherPoster",
-        @"com.apple.Posters.UnityPosterApp.Unity2025Poster",
-        @"com.apple.Posters.UnityPosterApp.UnityPosterExtension",
-        @"com.apple.Posters.UnityPosterApp.RhizomePoster",
-        @"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster"
-    ];
-
-    NSString *path = [[container stringByAppendingPathComponent:@"Library/Preferences"]
-                      stringByAppendingPathComponent:@"com.apple.PosterBoard.unprotectedUserDefaults.plist"];
+/// Merges PosterBoard's reload flags and extension arrays into one
+/// unprotectedUserDefaults.plist, preserving every unrelated key already there.
+- (BOOL)mergePosterBoardPreferencesAtPath:(NSString *)path
+                             containerIDs:(NSArray<NSString *> *)containerIDs
+                       completedMigrations:(NSArray<NSString *> *)completedMigrations {
     id existing = TMReadPlist(path);
     NSMutableDictionary *dict = [existing isKindOfClass:NSDictionary.class]
         ? [existing mutableCopy] : [NSMutableDictionary dictionary];
@@ -746,10 +615,48 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     uid_t uid; gid_t gid;
     TMGetOwner(@"/var/mobile", &uid, &gid);
-    if (TMWriteBinaryPlist(dict, path, nil)) {
+    BOOL wrote = TMWriteBinaryPlist(dict, path, nil);
+    if (wrote) {
         chown(path.fileSystemRepresentation, uid, gid);
         chmod(path.fileSystemRepresentation, 0644);
+    } else {
+        NSLog(@"[tendiesd] could not write PosterBoard prefs at %@", path);
     }
+    return wrote;
+}
+
+/// Writes PosterBoard's container-scoped and global unprotected defaults, then
+/// SIGKILLs PosterBoard so it re-reads descriptors and the reset flags on its
+/// next launch. Both stores are merged, never overwritten wholesale.
+- (void)updatePosterBoardPreferencesForContainer:(NSString *)container {
+    NSArray<NSString *> *containerIDs = @[
+        kExtCollectionsModern, kExtCollections, kExtMercury, kExtMercuryModern, kExtPhotos
+    ];
+    NSArray<NSString *> *completedMigrations = @[
+        @"com.apple.Posters.UnityPosterApp.ExtragalacticPoster",
+        @"com.apple.Posters.WeatherPosterApp.WeatherPoster",
+        @"com.apple.Posters.UnityPosterApp.Unity2025Poster",
+        @"com.apple.Posters.UnityPosterApp.UnityPosterExtension",
+        @"com.apple.Posters.UnityPosterApp.RhizomePoster",
+        @"com.apple.Posters.KaleidoscopePosterApp.KaleidoscopePoster"
+    ];
+    NSArray<NSString *> *targets = @[
+        [[container stringByAppendingPathComponent:@"Library/Preferences"]
+            stringByAppendingPathComponent:@"com.apple.PosterBoard.unprotectedUserDefaults.plist"],
+        @"/var/mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist"
+    ];
+    for (NSString *path in targets) {
+        [self mergePosterBoardPreferencesAtPath:path
+                                   containerIDs:containerIDs
+                             completedMigrations:completedMigrations];
+    }
+}
+
+- (int)reloadPosterBoardForContainer:(NSString *)container {
+    [self updatePosterBoardPreferencesForContainer:container];
+    int killed = TMKillProcessesNamed(@"PosterBoard");
+    NSLog(@"[tendiesd] PosterBoard prefs refreshed; killed %d PosterBoard process(es)", killed);
+    return killed;
 }
 
 #pragma mark - Status
@@ -764,6 +671,100 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
         @"pbContainer": pb ?: [NSNull null]
     } mutableCopy];
     if (!pb && err) resp[@"pbError"] = TMExtractErrorMessage(err);
+    return resp;
+}
+
+static NSDictionary *TMPreferenceSummary(NSString *path) {
+    id obj = TMReadPlist(path);
+    NSDictionary *dict = [obj isKindOfClass:NSDictionary.class] ? obj : nil;
+    return @{
+        @"exists": @(dict != nil),
+        @"resetProtections": @(dict[@"PBF_RESET_FILE_PROTECTIONS"] != nil ? [dict[@"PBF_RESET_FILE_PROTECTIONS"] boolValue] : NO),
+        @"localeDidChange": @(dict[@"PBF_LOCALE_DID_CHANGE"] != nil ? [dict[@"PBF_LOCALE_DID_CHANGE"] boolValue] : NO)
+    };
+}
+
+- (NSDictionary *)opDiagnostics {
+    NSError *err = nil;
+    NSString *container = [self posterBoardContainer:&err];
+    NSMutableDictionary *resp = [@{
+        @"ok": @YES,
+        @"version": TMDaemonVersion,
+        @"manifestSchema": @([self manifestSchemaVersion]),
+        @"pbFound": @(container != nil),
+        @"pbContainer": container ?: [NSNull null]
+    } mutableCopy];
+    if (!container && err) resp[@"pbError"] = TMExtractErrorMessage(err);
+
+    NSMutableArray *manifest = [self loadManifest];
+    NSUInteger manifestEntries = 0;
+    NSUInteger liveManagedEntries = 0;
+    NSString *extRoot = container ? [self extensionsRootForContainer:container] : nil;
+    if (container) {
+        resp[@"extensionsRoot"] = extRoot;
+        resp[@"extensionsRootExists"] = @(TMIsDirectory(extRoot));
+
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSMutableArray<NSDictionary *> *extensionSummaries = [NSMutableArray array];
+        NSArray<NSString *> *extensions = TMIsDirectory(extRoot)
+            ? [fm contentsOfDirectoryAtPath:extRoot error:nil] : @[];
+        for (NSString *ext in [extensions sortedArrayUsingSelector:@selector(compare:)]) {
+            if (!TMIsSafeExtension(ext)) continue;
+            NSString *descDir = [[extRoot stringByAppendingPathComponent:ext]
+                                 stringByAppendingPathComponent:@"descriptors"];
+            if (!TMIsDirectory(descDir)) continue;
+            NSArray<NSString *> *folders = [fm contentsOfDirectoryAtPath:descDir error:nil];
+            NSMutableArray<NSString *> *componentFolders = [NSMutableArray array];
+            NSMutableArray<NSString *> *numericIDs = [NSMutableArray array];
+            for (NSString *folder in [folders sortedArrayUsingSelector:@selector(compare:)]) {
+                if ([folder hasPrefix:@"."] || !TMIsSafeComponent(folder)) continue;
+                NSString *path = [descDir stringByAppendingPathComponent:folder];
+                if (!TMIsDirectory(path)) continue;
+                [componentFolders addObject:folder];
+                NSString *marker = [path stringByAppendingPathComponent:kMarkerDescriptorID];
+                NSString *raw = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+                NSString *token = raw ? TMNumericToken(raw) : nil;
+                if (token) [numericIDs addObject:token];
+            }
+            [numericIDs sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+                return [a compare:b options:NSNumericSearch];
+            }];
+            NSUInteger idLimit = MIN(numericIDs.count, (NSUInteger)64);
+            NSUInteger folderLimit = MIN(componentFolders.count, (NSUInteger)24);
+            [extensionSummaries addObject:@{
+                @"extension": ext,
+                @"descriptorCount": @(componentFolders.count),
+                @"numericIDs": [numericIDs subarrayWithRange:NSMakeRange(0, idLimit)],
+                @"folders": [componentFolders subarrayWithRange:NSMakeRange(0, folderLimit)]
+            }];
+        }
+        resp[@"extensions"] = extensionSummaries;
+
+        for (NSDictionary *record in manifest) {
+            if (![record isKindOfClass:NSDictionary.class]) continue;
+            NSArray *recordEntries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+            for (NSDictionary *entry in recordEntries) {
+                if (![entry isKindOfClass:NSDictionary.class]) continue;
+                NSString *ext = entry[@"extension"];
+                NSString *folder = entry[@"folder"];
+                if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+                manifestEntries++;
+                NSString *path = [[[extRoot stringByAppendingPathComponent:ext]
+                                   stringByAppendingPathComponent:@"descriptors"]
+                                  stringByAppendingPathComponent:folder];
+                if (TMIsDirectory(path)) liveManagedEntries++;
+            }
+        }
+        resp[@"prefsContainer"] = TMPreferenceSummary(
+            [[container stringByAppendingPathComponent:@"Library/Preferences"]
+             stringByAppendingPathComponent:@"com.apple.PosterBoard.unprotectedUserDefaults.plist"]);
+    }
+    resp[@"prefsGlobal"] = TMPreferenceSummary(
+        @"/var/mobile/Library/Preferences/com.apple.PosterBoard.unprotectedUserDefaults.plist");
+    resp[@"manifestPacks"] = @(manifest.count);
+    resp[@"manifestEntries"] = @(manifestEntries);
+    resp[@"liveManagedEntries"] = @(liveManagedEntries);
+    resp[@"missingManagedEntries"] = @(manifestEntries - MIN(manifestEntries, liveManagedEntries));
     return resp;
 }
 
@@ -882,15 +883,15 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
         NSString *oldID = [self numericDescriptorIDInFolder:sourceFolder];
         NSString *newID = nil;
         if (oldID) {
-            newID = [self freshNumericIDWithLength:oldID.length avoiding:usedIDs];
+            newID = [self freshDescriptorIDAvoiding:usedIDs];
             if (!newID) {
-                [failures addObject:[NSString stringWithFormat:@"Could not assign a unique %lu-digit identifier to descriptor %@.",
-                                     (unsigned long)oldID.length, sourceFolder.lastPathComponent]];
+                [failures addObject:[NSString stringWithFormat:@"Could not assign a unique 5-digit identifier to descriptor %@.",
+                                     sourceFolder.lastPathComponent]];
                 continue;
             }
             [usedIDs addObject:newID];
         }
-        if (![self rewriteIdentifiersInFolder:sourceFolder newID:newID ?: @"" newUUID:TMNewUUID()]) {
+        if (![self rewriteIdentifiersInFolder:sourceFolder newID:newID ?: @""]) {
             [failures addObject:[NSString stringWithFormat:@"Could not assign a unique identifier to descriptor %@.", sourceFolder.lastPathComponent]];
             continue;
         }
@@ -959,7 +960,7 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
         return @{ @"ok": @NO, @"error": @"Failed to write the installed-wallpapers manifest." };
     }
 
-    [self updatePosterBoardPreferencesForContainer:container];
+    int killed = [self reloadPosterBoardForContainer:container];
     cleanup();
     installedAt = record[@"installedAt"];
 
@@ -973,7 +974,8 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
             @"target": primaryTarget,
             @"installedAt": installedAt
         },
-        @"respringRequired": @YES
+        @"killedPosterBoard": @(killed),
+        @"respringRequired": @(killed == 0)
     } mutableCopy];
     if (warnings.count) resp[@"warnings"] = warnings;
     if (failures.count) resp[@"failures"] = failures;
@@ -1201,13 +1203,15 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
     }
 
     [self saveManifest:manifest];
+    int killed = 0;
     if (removed > 0) {
-        [self updatePosterBoardPreferencesForContainer:container];
+        killed = [self reloadPosterBoardForContainer:container];
     }
     NSMutableDictionary *resp = [@{
         @"ok": @YES,
         @"removed": @(removed),
-        @"respringRequired": @(removed > 0)
+        @"killedPosterBoard": @(killed),
+        @"respringRequired": @(removed > 0 && killed == 0)
     } mutableCopy];
     if (errors.count) resp[@"errors"] = errors;
     return resp;
@@ -1240,13 +1244,19 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
             }
         }
         [self saveManifest:@[]];
-        if (removed > 0) [self updatePosterBoardPreferencesForContainer:container];
-        return @{ @"ok": @YES, @"removed": @(removed), @"respringRequired": @(removed > 0) };
+        int killed = 0;
+        if (removed > 0) killed = [self reloadPosterBoardForContainer:container];
+        return @{
+            @"ok": @YES,
+            @"removed": @(removed),
+            @"killedPosterBoard": @(killed),
+            @"respringRequired": @(removed > 0 && killed == 0)
+        };
     } else if ([scope isEqualToString:@"collections"]) {
         // Collections refresh is non-destructive: stock and user descriptors
-        // stay in place; only PosterBoard's reload flags are merged in.
-        [self updatePosterBoardPreferencesForContainer:container];
-        return @{ @"ok": @YES, @"removed": @0, @"refreshed": @YES };
+        // stay in place; merge PosterBoard's reload flags and restart it.
+        int killed = [self reloadPosterBoardForContainer:container];
+        return @{ @"ok": @YES, @"removed": @0, @"refreshed": @YES, @"killedPosterBoard": @(killed) };
     }
     return @{ @"ok": @NO, @"error": @"Unknown reset scope." };
 }
@@ -1275,6 +1285,7 @@ static NSArray<NSString *> *TMMergedStringArray(id existing, NSArray<NSString *>
         @try {
             [self migrateLegacyInstallsIfNeeded];
             if ([op isEqualToString:@"status"]) return [self opStatus];
+            if ([op isEqualToString:@"diagnostics"]) return [self opDiagnostics];
             if ([op isEqualToString:@"list"]) return [self opList];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];

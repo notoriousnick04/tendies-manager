@@ -1,33 +1,7 @@
 #import "TMWallpapersViewController.h"
 #import "TMClient.h"
+#import "TMCollectionsRefresh.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#import <dlfcn.h>
-#import <string.h>
-
-/// Pocket Poster's live Collections reload: calls IPSettingsUtilities
-/// -setLanguage: with the current AppleLanguages entry so PosterBoard rebuilds
-/// its Collections list without deleting any descriptors or killing PosterBoard.
-static BOOL TMTriggerCollectionsRefresh(void) {
-    Class settings = NSClassFromString(@"IPSettingsUtilities");
-    if (!settings) {
-        void *handle = dlopen("/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard", RTLD_LAZY);
-        if (handle) settings = NSClassFromString(@"IPSettingsUtilities");
-    }
-    if (!settings) return NO;
-    SEL selector = NSSelectorFromString(@"setLanguage:");
-    if (![settings respondsToSelector:selector]) return NO;
-    NSArray<NSString *> *languages = [[NSUserDefaults standardUserDefaults] stringArrayForKey:@"AppleLanguages"];
-    NSString *language = languages.firstObject.length ? languages.firstObject : @"en";
-    NSMethodSignature *signature = [settings methodSignatureForSelector:selector];
-    IMP implementation = [settings methodForSelector:selector];
-    if (!signature || !implementation) return NO;
-    if (signature.methodReturnType && strcmp(signature.methodReturnType, "v") == 0) {
-        ((void (*)(id, SEL, id))implementation)((id)settings, selector, language);
-        return YES;
-    }
-    id result = ((id (*)(id, SEL, id))implementation)((id)settings, selector, language);
-    return result != nil;
-}
 
 @interface TMWallpapersViewController () <UIDocumentPickerDelegate>
 
@@ -132,6 +106,11 @@ static BOOL TMTriggerCollectionsRefresh(void) {
     }];
     toggle.state = self.showUnmanaged ? UIMenuElementStateOn : UIMenuElementStateOff;
 
+    UIAction *diagnostics = [UIAction actionWithTitle:@"Diagnostics…"
+                                                image:[UIImage systemImageNamed:@"info.circle"]
+                                           identifier:nil
+                                              handler:^(UIAction *a) { [weakSelf showDiagnostics]; }];
+
     UIAction *removeAll = [UIAction actionWithTitle:@"Remove All Installed…"
                                               image:[UIImage systemImageNamed:@"trash"]
                                          identifier:nil
@@ -150,7 +129,7 @@ static BOOL TMTriggerCollectionsRefresh(void) {
                                            handler:^(UIAction *a) { [weakSelf confirmRespring]; }];
 
     return [UIMenu menuWithTitle:@""
-                        children:@[ refresh, toggle, removeAll, refreshCollections, respring ]];
+                        children:@[ refresh, toggle, diagnostics, removeAll, refreshCollections, respring ]];
 }
 
 - (void)rebuildMenu {
@@ -543,8 +522,9 @@ static BOOL TMTriggerCollectionsRefresh(void) {
         NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
         NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : displayName;
         NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
+        TMTriggerCollectionsRefresh();
         NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” is installed — %@ descriptor%@ added to PosterBoard. Respring to refresh the wallpaper picker.",
+            @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
             name, count, count.integerValue == 1 ? @"" : @"s"];
         NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
         if (warnings.count > 0) {
@@ -563,7 +543,7 @@ static BOOL TMTriggerCollectionsRefresh(void) {
     NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"this wallpaper";
     NSString *title = managed ? [NSString stringWithFormat:@"Remove “%@”?", name] : @"Delete Descriptor?";
     NSString *message = managed
-        ? @"This deletes the wallpaper's descriptor from PosterBoard. Respring afterwards to refresh the wallpaper picker."
+        ? @"This deletes the wallpaper's descriptor from PosterBoard. PosterBoard will be restarted to reload Collections."
         : @"This descriptor was not installed by Tendies. Deleting it removes it from PosterBoard directly.";
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -594,14 +574,15 @@ static BOOL TMTriggerCollectionsRefresh(void) {
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
         NSArray *errors = [resp[@"errors"] isKindOfClass:NSArray.class] ? resp[@"errors"] : nil;
+        if (removed.integerValue > 0) TMTriggerCollectionsRefresh();
         if (errors.count > 0) {
             NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\n%@",
                                  removed, removed.integerValue == 1 ? @"" : @"s", [errors componentsJoinedByString:@"\n"]];
             [self_ showAlertWithTitle:@"Removed With Issues" message:message offerRespring:removed.integerValue > 0];
         } else {
-            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. Respring to refresh the wallpaper picker.",
+            NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
                                  removed, removed.integerValue == 1 ? @"" : @"s"];
-            [self_ showAlertWithTitle:@"Removed" message:message offerRespring:YES];
+            [self_ showAlertWithTitle:@"Removed" message:message];
         }
         [self_ reloadList];
     }];
@@ -612,7 +593,7 @@ static BOOL TMTriggerCollectionsRefresh(void) {
     NSUInteger count = self.managedItems.count;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Remove All Installed Wallpapers?"
                                                                    message:[NSString stringWithFormat:
-        @"This deletes every wallpaper installed by Tendies (%lu pack%@). Respring afterwards to refresh the wallpaper picker.",
+        @"This deletes every wallpaper installed by Tendies (%lu pack%@). PosterBoard will be restarted to reload Collections.",
         (unsigned long)count, count == 1 ? @"" : @"s"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
@@ -642,10 +623,10 @@ static BOOL TMTriggerCollectionsRefresh(void) {
         [self_ setBusy:NO text:nil];
         if (triggered) {
             [self_ showAlertWithTitle:@"Collections Refreshed"
-                              message:@"PosterBoard was asked to reload its Collections."];
+                              message:@"PosterBoard was restarted and asked to reload Collections. New wallpapers can take a few minutes to appear under Add New Wallpaper → Collections."];
         } else {
-            [self_ showAlertWithTitle:@"Refresh Unavailable"
-                              message:@"This iOS build did not accept the live Collections refresh. Use Respring to refresh the wallpaper picker."
+            [self_ showAlertWithTitle:@"Refresh Requested"
+                              message:@"PosterBoard was restarted and its reload flags were reset. New wallpapers can take a few minutes to appear; if they do not, respring or reboot."
                        offerRespring:YES];
         }
         [self_ reloadList];
@@ -670,10 +651,89 @@ static BOOL TMTriggerCollectionsRefresh(void) {
             return;
         }
         NSNumber *removed = [resp[@"removed"] isKindOfClass:NSNumber.class] ? resp[@"removed"] : @0;
-        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@. Respring to refresh the wallpaper picker.",
+        if (removed.integerValue > 0) TMTriggerCollectionsRefresh();
+        NSString *message = [NSString stringWithFormat:@"Removed %@ descriptor%@.\n\nPosterBoard was restarted and Collections is reloading. The change can take a few minutes to appear.",
                              removed, removed.integerValue == 1 ? @"" : @"s"];
-        [self_ showAlertWithTitle:successTitle message:message offerRespring:removed.integerValue > 0];
+        [self_ showAlertWithTitle:successTitle message:message];
         [self_ reloadList];
+    }];
+}
+
+- (NSString *)formatDiagnostics:(NSDictionary *)resp {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSString *version = [resp[@"version"] isKindOfClass:NSString.class] ? resp[@"version"] : @"?";
+    NSNumber *schema = [resp[@"manifestSchema"] isKindOfClass:NSNumber.class] ? resp[@"manifestSchema"] : @0;
+    [lines addObject:[NSString stringWithFormat:@"Daemon %@ · manifest schema %@", version, schema]];
+
+    if ([resp[@"pbFound"] boolValue]) {
+        NSString *container = [resp[@"pbContainer"] isKindOfClass:NSString.class] ? resp[@"pbContainer"] : @"?";
+        [lines addObject:[@"PosterBoard: " stringByAppendingString:container]];
+    } else {
+        NSString *pbError = [resp[@"pbError"] isKindOfClass:NSString.class] ? resp[@"pbError"] : @"not found";
+        [lines addObject:[@"PosterBoard: " stringByAppendingString:pbError]];
+    }
+    if ([resp[@"extensionsRoot"] isKindOfClass:NSString.class]) {
+        [lines addObject:[NSString stringWithFormat:@"Extensions root: %@",
+                          [resp[@"extensionsRootExists"] boolValue] ? @"present" : @"missing"]];
+    }
+
+    NSArray *extensions = [resp[@"extensions"] isKindOfClass:NSArray.class] ? resp[@"extensions"] : @[];
+    if (extensions.count == 0) {
+        [lines addObject:@"Extensions: no descriptor directories found"];
+    }
+    for (NSDictionary *summary in extensions) {
+        if (![summary isKindOfClass:NSDictionary.class]) continue;
+        NSString *ext = [summary[@"extension"] isKindOfClass:NSString.class] ? summary[@"extension"] : @"?";
+        NSNumber *count = [summary[@"descriptorCount"] isKindOfClass:NSNumber.class] ? summary[@"descriptorCount"] : @0;
+        NSArray<NSString *> *ids = [summary[@"numericIDs"] isKindOfClass:NSArray.class] ? summary[@"numericIDs"] : @[];
+        NSUInteger shown = MIN(ids.count, (NSUInteger)12);
+        NSString *idText = shown ? [[ids subarrayWithRange:NSMakeRange(0, shown)] componentsJoinedByString:@", "] : @"none";
+        if (ids.count > shown) idText = [idText stringByAppendingFormat:@" (+%lu more)", (unsigned long)(ids.count - shown)];
+        [lines addObject:[NSString stringWithFormat:@"%@: %@ desc · IDs %@", ext, count, idText]];
+    }
+
+    NSNumber *packs = [resp[@"manifestPacks"] isKindOfClass:NSNumber.class] ? resp[@"manifestPacks"] : @0;
+    NSNumber *entries = [resp[@"manifestEntries"] isKindOfClass:NSNumber.class] ? resp[@"manifestEntries"] : @0;
+    NSNumber *live = [resp[@"liveManagedEntries"] isKindOfClass:NSNumber.class] ? resp[@"liveManagedEntries"] : @0;
+    NSNumber *missing = [resp[@"missingManagedEntries"] isKindOfClass:NSNumber.class] ? resp[@"missingManagedEntries"] : @0;
+    [lines addObject:[NSString stringWithFormat:@"Manifest: %@ pack%@ · %@ entries · %@ live · %@ missing",
+                      packs, packs.integerValue == 1 ? @"" : @"s", entries, live, missing]];
+
+    NSDictionary *pc = [resp[@"prefsContainer"] isKindOfClass:NSDictionary.class] ? resp[@"prefsContainer"] : @{};
+    NSDictionary *pg = [resp[@"prefsGlobal"] isKindOfClass:NSDictionary.class] ? resp[@"prefsGlobal"] : @{};
+    [lines addObject:[NSString stringWithFormat:@"Prefs reset/locale — container: %@/%@ (file %@) · global: %@/%@ (file %@)",
+                      [pc[@"resetProtections"] boolValue] ? @"yes" : @"no",
+                      [pc[@"localeDidChange"] boolValue] ? @"yes" : @"no",
+                      [pc[@"exists"] boolValue] ? @"found" : @"missing",
+                      [pg[@"resetProtections"] boolValue] ? @"yes" : @"no",
+                      [pg[@"localeDidChange"] boolValue] ? @"yes" : @"no",
+                      [pg[@"exists"] boolValue] ? @"found" : @"missing"]];
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)showDiagnostics {
+    if (self.busy) return;
+    [self setBusy:YES text:@"Reading diagnostics…"];
+    __weak typeof(self) weakSelf = self;
+    [self.client sendRequestAsync:@{ @"op": @"diagnostics" } completion:^(NSDictionary *resp, NSError *err) {
+        TMWallpapersViewController *self_ = weakSelf;
+        if (!self_) return;
+        [self_ setBusy:NO text:nil];
+        if (err || ![resp[@"ok"] boolValue]) {
+            NSString *message = err ? err.localizedDescription
+                : ([resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.");
+            [self_ showAlertWithTitle:@"Diagnostics Failed" message:message];
+            return;
+        }
+        NSString *text = [self_ formatDiagnostics:resp];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Diagnostics"
+                                                                       message:text
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Copy" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            UIPasteboard.generalPasteboard.string = text;
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [self_ presentViewController:alert animated:YES completion:nil];
     }];
 }
 

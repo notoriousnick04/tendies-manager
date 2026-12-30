@@ -1,6 +1,7 @@
 #import "TMWallpaperDetailViewController.h"
 #import "TMCommunityViewController.h"
 #import "TMClient.h"
+#import "TMCollectionsRefresh.h"
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -536,8 +537,9 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             }
             NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
             NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
+            TMTriggerCollectionsRefresh();
             NSMutableString *message = [NSMutableString stringWithFormat:
-                @"“%@” is installed — %@ descriptor%@ added to PosterBoard. Respring to refresh the wallpaper picker.",
+                @"“%@” is installed — %@ descriptor%@ added to PosterBoard.\n\nPosterBoard was restarted and Collections is reloading. It can take a few minutes to appear under Add New Wallpaper → Collections. If it does not show up, tap Refresh Collections in the … menu or reboot.",
                 item.name, count, count.integerValue == 1 ? @"" : @"s"];
             NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
             if (warnings.count > 0) {
