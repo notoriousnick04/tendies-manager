@@ -968,9 +968,12 @@ static UIImage *TMOtherTileImage(void) {
         NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
         NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : @"Wallpaper";
         NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
+        NSString *source = [resp[@"source"] isEqualToString:@"archive"]
+            ? @"from the stored archive"
+            : @"in place";
         NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” was rebuilt — %@ descriptor%@ re-keyed and normalized for this device.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
-            name, count, count.integerValue == 1 ? @"" : @"s"];
+            @"“%@” was rebuilt %@ — %@ descriptor%@ re-keyed and normalized for this device.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
+            name, source, count, count.integerValue == 1 ? @"" : @"s"];
         NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
         if (warnings.count > 0) {
             [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
