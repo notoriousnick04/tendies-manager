@@ -103,10 +103,24 @@ static UIImage *TMOtherTileImage(void) {
         [self.badgeLabel removeFromSuperview];
         self.badgeLabel = nil;
     }
-    if (managed) return;
-    UILabel *badge = [TMTheme pillLabelWithText:@"Other"
-                                         symbol:nil
-                                      textColor:UIColor.secondaryLabelColor
+    NSString *badgeText = nil;
+    NSString *badgeSymbol = nil;
+    UIColor *badgeColor = nil;
+    if (managed) {
+        NSNumber *rebuiltAt = [item[@"rebuiltAt"] isKindOfClass:NSNumber.class] ? item[@"rebuiltAt"] : nil;
+        if (rebuiltAt.doubleValue > 0) {
+            badgeText = @"Rebuilt";
+            badgeSymbol = @"arrow.triangle.2.circlepath";
+            badgeColor = [TMTheme accentColor];
+        }
+    } else {
+        badgeText = @"Other";
+        badgeColor = UIColor.secondaryLabelColor;
+    }
+    if (badgeText.length == 0) return;
+    UILabel *badge = [TMTheme pillLabelWithText:badgeText
+                                         symbol:badgeSymbol
+                                      textColor:badgeColor
                                 backgroundColor:[TMTheme mutedFillColor]];
     badge.translatesAutoresizingMaskIntoConstraints = NO;
     [badge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];

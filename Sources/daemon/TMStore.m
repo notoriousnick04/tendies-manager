@@ -12,7 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.31";
+NSString *const TMDaemonVersion = @"1.4.32";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -4729,6 +4729,7 @@ rollback:
         NSString *recordID = [record[@"id"] isKindOfClass:NSString.class] ? record[@"id"] : @"";
         if (recordID.length == 0) continue;
         NSNumber *installedAt = [record[@"installedAt"] isKindOfClass:NSNumber.class] ? record[@"installedAt"] : @0;
+        NSNumber *rebuiltAt = [record[@"rebuiltAt"] isKindOfClass:NSNumber.class] ? record[@"rebuiltAt"] : @0;
         NSArray<NSString *> *sortedFolders = [folderNames.allObjects sortedArrayUsingSelector:@selector(compare:)];
         [items addObject:@{
             @"key": [@"m:" stringByAppendingString:recordID],
@@ -4737,6 +4738,7 @@ rollback:
             @"target": [record[@"target"] isKindOfClass:NSString.class] ? record[@"target"] : kExtCollections,
             @"label": [self uniqueLabelsForExtensions:extensions],
             @"installedAt": installedAt,
+            @"rebuiltAt": rebuiltAt,
             @"descriptorCount": @(folderNames.count),
             @"folders": sortedFolders,
             @"extensions": extensions.allObjects,
