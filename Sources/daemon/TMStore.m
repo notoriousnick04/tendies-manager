@@ -12,7 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.30";
+NSString *const TMDaemonVersion = @"1.4.31";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -655,17 +655,39 @@ static NSData *TMDefaultGalleryOptionsData(NSString *displayName) {
     return [kDataDir stringByAppendingPathComponent:@"archives"];
 }
 
+- (NSString *)backupsDirectory {
+    return [kDataDir stringByAppendingPathComponent:@"backups"];
+}
+
+- (NSString *)backupDirectoryForRecordID:(NSString *)recordID {
+    if (!TMIsSafeComponent(recordID)) return nil;
+    NSString *dir = [self.backupsDirectory stringByAppendingPathComponent:recordID];
+    return TMPathInside(dir, self.backupsDirectory) ? dir : nil;
+}
+
+- (BOOL)recordHasRestoreBackup:(NSString *)recordID {
+    NSString *dir = [self backupDirectoryForRecordID:recordID];
+    if (!dir.length || !TMIsDirectory(dir)) return NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    return [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"record.json"]] &&
+           [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"entries.json"]] &&
+           TMIsDirectory([dir stringByAppendingPathComponent:@"entries"]);
+}
+
 - (void)prepareDataDirectory {
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:kDataDir withIntermediateDirectories:YES attributes:nil error:nil];
     [fm createDirectoryAtPath:self.tmpDirectory withIntermediateDirectories:YES attributes:nil error:nil];
     [fm createDirectoryAtPath:self.archivesDirectory withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm createDirectoryAtPath:self.backupsDirectory withIntermediateDirectories:YES attributes:nil error:nil];
     uid_t uid; gid_t gid;
     TMGetOwner(@"/var/mobile", &uid, &gid);
     chown(kDataDir.fileSystemRepresentation, uid, gid);
     chmod(kDataDir.fileSystemRepresentation, 0755);
     chown(self.archivesDirectory.fileSystemRepresentation, uid, gid);
     chmod(self.archivesDirectory.fileSystemRepresentation, 0700);
+    chown(self.backupsDirectory.fileSystemRepresentation, uid, gid);
+    chmod(self.backupsDirectory.fileSystemRepresentation, 0700);
     chmod(self.tmpDirectory.fileSystemRepresentation, 0700);
 }
 
@@ -4248,7 +4270,12 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
         }
         chown(livePath.fileSystemRepresentation, uid, gid);
         chmod(livePath.fileSystemRepresentation, 0755);
-        [backups addObject:@{ @"live": livePath, @"backup": backup }];
+        [backups addObject:@{
+            @"live": livePath,
+            @"backup": backup,
+            @"extension": item[@"extension"],
+            @"folder": item[@"folder"]
+        }];
     }
 
     {
@@ -4261,8 +4288,70 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
             err = TMError(7303, @"Failed to write the installed-wallpapers manifest.");
             goto rollback;
         }
-        for (NSDictionary *pair in backups) {
-            [fm removeItemAtPath:pair[@"backup"] error:nil];
+        BOOL keptBackup = NO;
+        NSString *backupRoot = [self backupDirectoryForRecordID:recordID];
+        if (backupRoot.length) {
+            NSString *tmpBackup = [self.backupsDirectory stringByAppendingPathComponent:
+                                   [@".tmp-" stringByAppendingString:TMNewUUID()]];
+            NSString *tmpEntries = [tmpBackup stringByAppendingPathComponent:@"entries"];
+            NSError *bkErr = nil;
+            BOOL saved = [fm createDirectoryAtPath:tmpEntries
+                       withIntermediateDirectories:YES attributes:nil error:&bkErr];
+            NSUInteger bi = 0;
+            for (NSDictionary *pair in backups) {
+                if (!saved) break;
+                bi++;
+                NSString *dst = [tmpEntries stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@"%lu", (unsigned long)bi]];
+                saved = [fm moveItemAtPath:pair[@"backup"] toPath:dst error:&bkErr];
+            }
+            if (saved) {
+                NSMutableArray *map = [NSMutableArray arrayWithCapacity:backups.count];
+                NSUInteger mi = 0;
+                for (NSDictionary *pair in backups) {
+                    mi++;
+                    [map addObject:@{
+                        @"extension": pair[@"extension"],
+                        @"folder": pair[@"folder"],
+                        @"entry": [NSString stringWithFormat:@"%lu", (unsigned long)mi]
+                    }];
+                }
+                NSData *snapshot = [NSJSONSerialization dataWithJSONObject:record
+                                                                    options:NSJSONWritingPrettyPrinted
+                                                                      error:nil];
+                NSData *mapData = [NSJSONSerialization dataWithJSONObject:map
+                                                                   options:NSJSONWritingPrettyPrinted
+                                                                     error:nil];
+                saved = snapshot && mapData &&
+                        [snapshot writeToFile:[tmpBackup stringByAppendingPathComponent:@"record.json"]
+                                     options:NSDataWritingAtomic error:&bkErr] &&
+                        [mapData writeToFile:[tmpBackup stringByAppendingPathComponent:@"entries.json"]
+                                     options:NSDataWritingAtomic error:&bkErr];
+            }
+            if (saved) {
+                TMChownTreeBounded(tmpBackup, uid, gid, 30000);
+                chown(tmpBackup.fileSystemRepresentation, uid, gid);
+                chmod(tmpBackup.fileSystemRepresentation, 0700);
+                NSString *oldBackup = [self.backupsDirectory stringByAppendingPathComponent:
+                                       [@".old-" stringByAppendingString:TMNewUUID()]];
+                BOOL hadOld = [fm fileExistsAtPath:backupRoot];
+                BOOL movedOld = !hadOld || [fm moveItemAtPath:backupRoot toPath:oldBackup error:nil];
+                if (movedOld && [fm moveItemAtPath:tmpBackup toPath:backupRoot error:nil]) {
+                    keptBackup = YES;
+                    if (hadOld) [fm removeItemAtPath:oldBackup error:nil];
+                } else {
+                    if (hadOld && movedOld) [fm moveItemAtPath:oldBackup toPath:backupRoot error:nil];
+                }
+            }
+            if (!keptBackup) {
+                [fm removeItemAtPath:tmpBackup error:nil];
+                [warnings addObject:@"Rebuild succeeded, but the previous version could not be saved for Restore."];
+            }
+        }
+        if (!keptBackup) {
+            for (NSDictionary *pair in backups) {
+                [fm removeItemAtPath:pair[@"backup"] error:nil];
+            }
         }
         cleanup();
 
@@ -4285,6 +4374,7 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
             @"ok": @YES,
             @"rebuilt": @(staged.count),
             @"source": rebuildSource,
+            @"canRestore": @(keptBackup),
             @"record": @{
                 @"id": recordID,
                 @"name": displayName,
@@ -4310,6 +4400,259 @@ rollback:
     return @{ @"ok": @NO,
               @"error": [NSString stringWithFormat:@"Rebuild failed and rolled back: %@",
                          err ? TMExtractErrorMessage(err) : @"unknown error"] };
+}
+
+- (NSDictionary *)opRestore:(NSDictionary *)request {
+    id keysObj = request[@"keys"];
+    if (![keysObj isKindOfClass:NSArray.class]) {
+        id keyObj = request[@"key"];
+        keysObj = [keyObj isKindOfClass:NSString.class] ? @[ keyObj ] : nil;
+    }
+    if (![keysObj isKindOfClass:NSArray.class] || ((NSArray *)keysObj).count == 0) {
+        return @{ @"ok": @NO, @"error": @"No wallpaper key was given." };
+    }
+    NSArray *keys = keysObj;
+    if (keys.count > 1) {
+        return @{ @"ok": @NO, @"error": @"Restore handles one installed wallpaper at a time." };
+    }
+    id keyObj = keys.firstObject;
+    if (![keyObj isKindOfClass:NSString.class] || ![((NSString *)keyObj) hasPrefix:@"m:"]) {
+        return @{ @"ok": @NO, @"error": @"Only wallpapers installed by Tendies can be restored." };
+    }
+    NSString *recordID = [(NSString *)keyObj substringFromIndex:2];
+    if (recordID.length == 0) return @{ @"ok": @NO, @"error": @"Invalid wallpaper key." };
+
+    NSError *err = nil;
+    NSString *container = [self posterBoardContainer:&err];
+    if (!container) return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
+    NSString *extRoot = [self extensionsRootForContainer:container];
+    if (!TMIsDirectory(extRoot)) {
+        return @{ @"ok": @NO, @"error": @"PosterBoard's extension store is missing." };
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *manifest = [self loadManifest];
+    NSInteger recordIndex = NSNotFound;
+    for (NSInteger i = 0; i < (NSInteger)manifest.count; i++) {
+        if ([manifest[i][@"id"] isEqual:recordID]) { recordIndex = i; break; }
+    }
+    if (recordIndex == NSNotFound) {
+        return @{ @"ok": @NO, @"error": @"That wallpaper is no longer installed." };
+    }
+    NSString *backupRoot = [self backupDirectoryForRecordID:recordID];
+    if (!backupRoot.length || !TMIsDirectory(backupRoot)) {
+        return @{ @"ok": @NO, @"error": @"There is no saved rebuild to restore." };
+    }
+    NSString *recordPath = [backupRoot stringByAppendingPathComponent:@"record.json"];
+    NSString *entriesPath = [backupRoot stringByAppendingPathComponent:@"entries.json"];
+    NSString *backupEntriesRoot = [backupRoot stringByAppendingPathComponent:@"entries"];
+    NSData *recordData = [NSData dataWithContentsOfFile:recordPath];
+    NSData *entriesData = [NSData dataWithContentsOfFile:entriesPath];
+    if (!recordData || !entriesData || !TMIsDirectory(backupEntriesRoot)) {
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup is incomplete." };
+    }
+    id recordObj = [NSJSONSerialization JSONObjectWithData:recordData options:0 error:nil];
+    id entriesObj = [NSJSONSerialization JSONObjectWithData:entriesData options:0 error:nil];
+    if (![recordObj isKindOfClass:NSDictionary.class] || ![entriesObj isKindOfClass:NSArray.class]) {
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup is not valid JSON." };
+    }
+    NSDictionary *snapshot = recordObj;
+    NSArray *backupMap = entriesObj;
+    if (![snapshot[@"id"] isEqual:recordID]) {
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup belongs to a different wallpaper." };
+    }
+    NSArray *snapshotEntries = [snapshot[@"entries"] isKindOfClass:NSArray.class] ? snapshot[@"entries"] : @[];
+    if (snapshotEntries.count == 0 || snapshotEntries.count > 64 || backupMap.count == 0 || backupMap.count > 64) {
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup has an invalid descriptor count." };
+    }
+    NSMutableSet<NSString *> *snapshotKeys = [NSMutableSet set];
+    for (id entryObj in snapshotEntries) {
+        if (![entryObj isKindOfClass:NSDictionary.class]) {
+            return @{ @"ok": @NO, @"error": @"The saved rebuild backup manifest entry is malformed." };
+        }
+        NSString *ext = entryObj[@"extension"];
+        NSString *folder = entryObj[@"folder"];
+        if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class] ||
+            !TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) {
+            return @{ @"ok": @NO, @"error": @"The saved rebuild backup manifest entry is invalid." };
+        }
+        [snapshotKeys addObject:[ext stringByAppendingFormat:@"\n%@", folder]];
+    }
+    if (snapshotKeys.count != snapshotEntries.count) {
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup manifest contains duplicate entries." };
+    }
+
+    uid_t uid; gid_t gid;
+    TMGetOwner(container, &uid, &gid);
+    NSString *stagingRoot = [self.tmpDirectory stringByAppendingPathComponent:
+                             [@"restore-" stringByAppendingString:TMNewUUID()]];
+    if (![fm createDirectoryAtPath:stagingRoot withIntermediateDirectories:YES attributes:nil error:&err]) {
+        return @{ @"ok": @NO, @"error": [@"Could not create restore staging: " stringByAppendingString:TMExtractErrorMessage(err)] };
+    }
+    void (^cleanup)(void) = ^{ [fm removeItemAtPath:stagingRoot error:nil]; };
+
+    NSMutableArray<NSDictionary *> *staged = [NSMutableArray array];
+    NSMutableSet<NSString *> *mapKeys = [NSMutableSet set];
+    NSUInteger mapIndex = 0;
+    for (id mappingObj in backupMap) {
+        mapIndex++;
+        if (![mappingObj isKindOfClass:NSDictionary.class]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The saved rebuild backup entry map is malformed." };
+        }
+        NSDictionary *mapping = mappingObj;
+        NSString *extension = mapping[@"extension"];
+        NSString *folder = mapping[@"folder"];
+        NSString *entry = mapping[@"entry"];
+        if (![extension isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class] ||
+            ![entry isKindOfClass:NSString.class] ||
+            !TMIsSafeExtension(extension) || !TMIsSafeComponent(folder) || !TMIsSafeComponent(entry)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The saved rebuild backup entry map is invalid." };
+        }
+        NSString *pairKey = [extension stringByAppendingFormat:@"\n%@", folder];
+        if (![snapshotKeys containsObject:pairKey] || [mapKeys containsObject:pairKey]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The saved rebuild backup does not match its manifest snapshot." };
+        }
+        [mapKeys addObject:pairKey];
+
+        NSString *source = [backupEntriesRoot stringByAppendingPathComponent:entry];
+        if (!TMPathInside(source, backupEntriesRoot) || !TMIsDirectory(source)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Saved backup folder %@ is missing.", entry] };
+        }
+        NSString *extDir = [extRoot stringByAppendingPathComponent:extension];
+        NSString *descDir = [extDir stringByAppendingPathComponent:@"descriptors"];
+        if (!TMIsDirectory(extDir) || !TMIsDirectory(descDir)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Target extension %@ is not installed on this device.", extension] };
+        }
+        NSString *livePath = [descDir stringByAppendingPathComponent:folder];
+        if (!TMPathInside(livePath, descDir) ||
+            ([fm fileExistsAtPath:livePath] && !TMIsDirectory(livePath))) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The live descriptor path is not a folder." };
+        }
+        NSString *work = [stagingRoot stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"entry-%lu", (unsigned long)mapIndex]];
+        NSError *copyErr = nil;
+        if (![self copyTree:source to:work uid:uid gid:gid error:&copyErr]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Could not stage backup folder %@: %@",
+                                             folder, TMExtractErrorMessage(copyErr)] };
+        }
+        TMChownTreeBounded(work, uid, gid, 30000);
+        if (!TMCheckRebuiltDescriptor(work)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:
+                                              @"Backup descriptor %@ failed validation; the installed copy was left untouched.", folder] };
+        }
+        [staged addObject:@{
+            @"extension": extension,
+            @"folder": folder,
+            @"live": livePath,
+            @"descDir": descDir,
+            @"work": work
+        }];
+    }
+    if (mapKeys.count != snapshotKeys.count) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": @"The saved rebuild backup is missing descriptor entries." };
+    }
+
+    NSMutableArray<NSDictionary *> *swapped = [NSMutableArray array];
+    void (^rollbackSwapped)(void) = ^{
+        for (NSDictionary *pair in swapped.reverseObjectEnumerator) {
+            NSString *live = pair[@"live"];
+            NSString *old = pair[@"old"];
+            [fm removeItemAtPath:live error:nil];
+            if ([old isKindOfClass:NSString.class] && old.length) {
+                [fm moveItemAtPath:old toPath:live error:nil];
+            }
+        }
+    };
+
+    for (NSDictionary *item in staged) {
+        NSString *livePath = item[@"live"];
+        NSString *descDir = item[@"descDir"];
+        NSString *work = item[@"work"];
+        if (!TMPathInside(livePath, descDir) || !TMPathInside(work, stagingRoot)) {
+            rollbackSwapped();
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"Restore failed and rolled back: restore path escaped its descriptor store." };
+        }
+        NSString *old = nil;
+        NSError *mvErr = nil;
+        if ([fm fileExistsAtPath:livePath]) {
+            old = [descDir stringByAppendingPathComponent:
+                   [@".restore-old-" stringByAppendingString:TMNewUUID()]];
+            if (![fm moveItemAtPath:livePath toPath:old error:&mvErr]) {
+                rollbackSwapped();
+                cleanup();
+                return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Restore failed and rolled back: %@",
+                                                 TMExtractErrorMessage(mvErr)] };
+            }
+        }
+        if (![fm moveItemAtPath:work toPath:livePath error:&mvErr]) {
+            if (old) [fm moveItemAtPath:old toPath:livePath error:nil];
+            rollbackSwapped();
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Restore failed and rolled back: %@",
+                                             TMExtractErrorMessage(mvErr)] };
+        }
+        chown(livePath.fileSystemRepresentation, uid, gid);
+        chmod(livePath.fileSystemRepresentation, 0755);
+        [swapped addObject:@{ @"live": livePath, @"old": old ?: @"" }];
+    }
+
+    NSMutableDictionary *restoredRecord = [snapshot mutableCopy];
+    restoredRecord[@"id"] = recordID;
+    manifest[recordIndex] = restoredRecord;
+    if (![self saveManifest:manifest]) {
+        rollbackSwapped();
+        cleanup();
+        return @{ @"ok": @NO, @"error": @"Restore failed and rolled back: could not write the installed-wallpapers manifest." };
+    }
+    for (NSDictionary *pair in swapped) {
+        NSString *old = pair[@"old"];
+        if ([old isKindOfClass:NSString.class] && old.length) [fm removeItemAtPath:old error:nil];
+    }
+    BOOL backupRemoved = [fm removeItemAtPath:backupRoot error:nil];
+    cleanup();
+
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    if (!backupRemoved) {
+        [warnings addObject:@"The wallpaper was restored, but the consumed backup could not be deleted."];
+    }
+    BOOL staleChanged = NO;
+    NSError *staleErr = nil;
+    if (![self refreshStaleConfigurationsForRecords:manifest
+                                     extensionsRoot:extRoot
+                                            changed:&staleChanged
+                                              error:&staleErr]) {
+        [warnings addObject:[@"Could not refresh a stale active poster configuration: " stringByAppendingString:TMExtractErrorMessage(staleErr) ?: @"unknown error"]];
+    } else if (staleChanged) {
+        NSLog(@"[tendiesd] restore refreshed stale active configuration copies");
+    }
+    int killed = [self reloadPosterBoardForContainer:container];
+    NSString *displayName = [restoredRecord[@"name"] isKindOfClass:NSString.class] ? restoredRecord[@"name"] : @"Wallpaper";
+    NSLog(@"[tendiesd] restore complete id=%@ name=%@ entries=%lu killedPosterBoard=%d",
+          recordID, displayName, (unsigned long)staged.count, killed);
+    NSMutableDictionary *resp = [@{
+        @"ok": @YES,
+        @"restored": @(staged.count),
+        @"record": @{
+            @"id": recordID,
+            @"name": displayName,
+            @"descriptorCount": @(staged.count),
+            @"restoredAt": @((long long)time(NULL))
+        },
+        @"canRestore": @([self recordHasRestoreBackup:recordID]),
+        @"killedPosterBoard": @(killed),
+        @"respringRequired": @(killed == 0)
+    } mutableCopy];
+    if (warnings.count) resp[@"warnings"] = warnings;
+    return resp;
 }
 
 #pragma mark - List
@@ -4398,7 +4741,8 @@ rollback:
             @"folders": sortedFolders,
             @"extensions": extensions.allObjects,
             @"size": @(size),
-            @"source": [record[@"source"] isKindOfClass:NSString.class] ? record[@"source"] : @""
+            @"source": [record[@"source"] isKindOfClass:NSString.class] ? record[@"source"] : @"",
+            @"canRestore": @([self recordHasRestoreBackup:recordID])
         }];
     }
     if (manifestChanged) [self saveManifest:manifest];
@@ -4505,6 +4849,8 @@ rollback:
                 NSString *archivePath = [self.archivesDirectory stringByAppendingPathComponent:archiveName];
                 if (TMPathInside(archivePath, self.archivesDirectory)) [fm removeItemAtPath:archivePath error:nil];
             }
+            NSString *backupDir = [self backupDirectoryForRecordID:recordID];
+            if (backupDir.length) [fm removeItemAtPath:backupDir error:nil];
             [manifest removeObjectAtIndex:idx];
             if (removed == before && errors.count == 0) {
                 [errors addObject:@"Files for that wallpaper were already gone."];
@@ -4588,6 +4934,12 @@ rollback:
                 [fm removeItemAtPath:[self.archivesDirectory stringByAppendingPathComponent:archiveName] error:nil];
             }
         }
+        NSArray<NSString *> *backupNames = [fm contentsOfDirectoryAtPath:self.backupsDirectory error:nil] ?: @[];
+        for (NSString *backupName in backupNames) {
+            if (TMIsSafeComponent(backupName)) {
+                [fm removeItemAtPath:[self.backupsDirectory stringByAppendingPathComponent:backupName] error:nil];
+            }
+        }
         int killed = 0;
         if (removed > 0) {
             NSLog(@"[tendiesd] reset managed removed=%d", removed);
@@ -4665,6 +5017,7 @@ rollback:
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
             if ([op isEqualToString:@"rebuild"]) return [self opRebuild:request];
+            if ([op isEqualToString:@"restore"]) return [self opRestore:request];
             if ([op isEqualToString:@"reset"]) return [self opReset:request];
             if ([op isEqualToString:@"respring"]) return [self opRespring];
             return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Unknown op: %@", op] };
