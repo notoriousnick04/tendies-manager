@@ -95,20 +95,19 @@ static UIImage *TMOtherTileImage(void) {
     NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"Wallpaper";
     self.nameLabel.text = name;
     self.detailLabel.text = subtitle;
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    self.accessoryType = UITableViewCellAccessoryNone;
 
     if (self.badgeLabel) {
         [self.rowStack removeArrangedSubview:self.badgeLabel];
         [self.badgeLabel removeFromSuperview];
         self.badgeLabel = nil;
     }
-    UIColor *textColor = managed ? [TMTheme successColor] : UIColor.secondaryLabelColor;
-    UIColor *fillColor = managed
-        ? [[TMTheme successColor] colorWithAlphaComponent:0.16]
-        : [TMTheme mutedFillColor];
-    UILabel *badge = [TMTheme pillLabelWithText:managed ? @"Installed" : @"Other"
-                                         symbol:managed ? @"checkmark.circle.fill" : nil
-                                      textColor:textColor
-                                backgroundColor:fillColor];
+    if (managed) return;
+    UILabel *badge = [TMTheme pillLabelWithText:@"Other"
+                                         symbol:nil
+                                      textColor:UIColor.secondaryLabelColor
+                                backgroundColor:[TMTheme mutedFillColor]];
     badge.translatesAutoresizingMaskIntoConstraints = NO;
     [badge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [badge setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -762,7 +761,7 @@ static UIImage *TMOtherTileImage(void) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         if (self.managedItems.count == 0) return nil;
-        return @"Swipe left on a wallpaper to remove it. Respring after changes to refresh the wallpaper picker.";
+        return @"Swipe left on an item to remove it. Respring after changes to refresh the wallpaper picker.";
     }
     if (!self.showUnmanaged || self.unmanagedItems.count == 0) return nil;
     return @"These descriptors were not installed by Tendies. Swipe left to delete one directly from PosterBoard.";

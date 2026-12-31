@@ -8,6 +8,5 @@ clang -std=c11 -D_GNU_SOURCE -O1 -g -Wall -Wextra -Werror \
 	-I"$ROOT/Sources/daemon" \
 	"$ROOT/Sources/daemon/TMCaml.c" \
 	"$ROOT/tools/tendies-lab/tmcamltool.c" \
-	$(pkg-config --cflags --libs libpng 2>/dev/null || echo "-lpng16 -lz") \
 	-o "$OUT/tmcamltool"
 echo "built: $OUT/tmcamltool"

@@ -350,7 +350,6 @@ def collect_docs(path: str):
 def classify_pack(pack):
     wp = pack["wallpaper"] or {}
     blockers = []
-    adapters = []
     families = []
     kind = pack["kind"]
     has_style = False
@@ -385,21 +384,12 @@ def classify_pack(pack):
                         has_opaque_float = True
     if kind == "parameterized-ca" or has_style:
         families.append("ParameterizedCA")
-        adapters.append("convert-parameterized-ca")
     if kind == "layered-animation" or pack["planes"]:
         families.append("LayeredAnimation")
-        adapters.append("normalize-classic")
     if (wp.get("family") or "").lower() == "marble" or "Lavender" in str(wp.get("name", "")):
         families.append("Marble/Lavender")
     if has_glass:
         families.append("LiquidGlass")
-        adapters.append("strip-liquid-glass")
-    if has_p:
-        adapters.append("rename-p-to-animation")
-    if has_displacement:
-        adapters.append("strip-parallax-animations")
-    if has_opaque_float:
-        adapters.append("relocate-opaque-floating")
     if has_content_anim:
         families.append("animated-content")
     if not families:
@@ -410,18 +400,10 @@ def classify_pack(pack):
         blockers.append("no CA bundles found")
     if wp.get("family") in ("Mercury", "Photos", "Unity") or pack.get("descriptor_kind") == "symbolic":
         blockers.append("provider mismatch: non-Collections descriptor")
-    if blockers:
-        verdict = "unsupported"
-    elif has_style:
-        verdict = "needs_adapter"  # converted in daemon; host preview does not rewrite yet
-    elif has_glass or has_p:
-        verdict = "needs_adapter"
-    else:
-        verdict = "supported"
+    verdict = "unsupported" if blockers else "supported"
     return {
         "verdict": verdict,
         "families": sorted(set(families)),
-        "adapters": sorted(set(adapters)),
         "blockers": blockers,
         "signals": {
             "parameterized_style": has_style, "liquid_glass": has_glass,
@@ -624,7 +606,7 @@ def cmd_inspect(args):
     for rep in out:
         c = rep["classify"]
         print(f"pack: {rep.get('name') or os.path.basename(rep['root'])}  kind={rep['kind']} family={rep.get('family')} logical={rep.get('logicalScreenClass')}")
-        print(f"  verdict={c['verdict']} families={','.join(c['families'])} adapters={','.join(c['adapters']) or '-'}")
+        print(f"  verdict={c['verdict']} families={','.join(c['families'])}")
         if c["blockers"]:
             print("  blockers: " + "; ".join(c["blockers"]))
         for pl in rep["planes"]:
