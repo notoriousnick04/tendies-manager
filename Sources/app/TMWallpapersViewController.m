@@ -961,7 +961,7 @@ static UIImage *TMOtherTileImage(void) {
     NSString *key = [item[@"key"] isKindOfClass:NSString.class] ? item[@"key"] : nil;
     if (!key.length) return;
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Rebuild “%@”?", name]
-                                                                   message:@"This re-keys and re-normalizes the installed descriptor for this device, then restarts PosterBoard. The wallpaper files are kept."
+                                                                   message:@"This extracts every CAML layer, recomposes the descriptor at the same coordinates, repacks a fresh .tendies archive for this device, and restarts PosterBoard. The original archive is kept."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
@@ -997,9 +997,13 @@ static UIImage *TMOtherTileImage(void) {
         NSString *source = [resp[@"source"] isEqualToString:@"archive"]
             ? @"from the stored archive"
             : @"in place";
+        NSNumber *layers = [resp[@"recomposedLayers"] isKindOfClass:NSNumber.class] ? resp[@"recomposedLayers"] : @0;
+        NSString *rebuiltArchive = [resp[@"rebuiltArchive"] isKindOfClass:NSString.class] ? resp[@"rebuiltArchive"] : nil;
         NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” was rebuilt %@ — %@ descriptor%@ re-keyed and normalized for this device.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
-            name, source, count, count.integerValue == 1 ? @"" : @"s"];
+            @"“%@” was rebuilt %@ — %@ descriptor%@ re-keyed and normalized for this device, %@ CAML layer%@ recomposed at their original coordinates%@.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
+            name, source, count, count.integerValue == 1 ? @"" : @"s",
+            layers, layers.integerValue == 1 ? @"" : @"s",
+            rebuiltArchive.length ? [NSString stringWithFormat:@" and repacked into %@", rebuiltArchive] : @" and repacked into a fresh .tendies archive"];
         NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
         if (warnings.count > 0) {
             [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];

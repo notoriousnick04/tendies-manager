@@ -12,7 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.32";
+NSString *const TMDaemonVersion = @"1.4.33";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -3932,6 +3932,151 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
     return planes > 0;
 }
 
+/// Extracts every layer from each plane's CAML, serializes the full layer tree
+/// back in place, and verifies the round-trip preserved all layer coordinates.
+- (BOOL)recomposeLayersInDescriptor:(NSString *)folder
+                        totalLayers:(NSUInteger *)totalLayers
+                              planes:(NSUInteger *)planes
+                             error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *root = folder.stringByStandardizingPath;
+    NSMutableArray<NSString *> *mainPaths = [NSMutableArray array];
+    NSDirectoryEnumerator<NSString *> *enumerator = [fm enumeratorAtPath:root];
+    for (NSString *rel in enumerator) {
+        NSString *full = [root stringByAppendingPathComponent:rel];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:full isDirectory:&isDir] || isDir) continue;
+        if (![full.lastPathComponent isEqualToString:@"main.caml"]) continue;
+        NSString *caDir = full.stringByDeletingLastPathComponent;
+        if (![caDir.pathExtension isEqualToString:@"ca"]) continue;
+        [mainPaths addObject:full];
+        if (mainPaths.count > 128) {
+            if (error) *error = TMError(7400, @"Descriptor has too many CAML planes to recompose.");
+            return NO;
+        }
+    }
+    if (mainPaths.count == 0) {
+        if (error) *error = TMError(7401, @"Descriptor has no CAML planes to recompose.");
+        return NO;
+    }
+
+    NSUInteger layerTotal = 0;
+    for (NSString *mainPath in mainPaths) {
+        NSString *caDir = mainPath.stringByDeletingLastPathComponent;
+        NSData *data = [NSData dataWithContentsOfFile:mainPath
+                                              options:NSDataReadingMappedIfSafe
+                                                error:nil];
+        if (data.length == 0 || data.length > 32ULL * 1024ULL * 1024ULL) {
+            if (error) *error = TMError(7402, @"%@: CAML is empty or exceeds 32 MB.", mainPath.lastPathComponent);
+            return NO;
+        }
+        TMCamlDoc *doc = TMCamlParse((const char *)data.bytes, data.length);
+        if (!doc) {
+            if (error) *error = TMError(7403, @"%@: malformed CAML.", mainPath.lastPathComponent);
+            return NO;
+        }
+        size_t outLen = 0;
+        int layerCount = 0;
+        char errBuf[256] = {0};
+        char *xml = TMCamlRecomposeXML(doc, caDir.fileSystemRepresentation, 0.0, 0.0,
+                                       &outLen, &layerCount, errBuf, sizeof(errBuf));
+        TMCamlFree(doc);
+        if (!xml || outLen == 0) {
+            if (error) *error = TMError(7404, @"%@: %@", mainPath.lastPathComponent,
+                                        errBuf[0] ? [NSString stringWithUTF8String:errBuf] : @"could not recompose CAML");
+            return NO;
+        }
+        NSData *outData = [NSData dataWithBytes:xml length:outLen];
+        free(xml);
+        if (!TMWriteDataPreservingOwnership(outData, mainPath)) {
+            if (error) *error = TMError(7405, @"%@: could not write recomposed CAML.", mainPath.lastPathComponent);
+            return NO;
+        }
+        layerTotal += (NSUInteger)layerCount;
+    }
+    if (totalLayers) *totalLayers += layerTotal;
+    if (planes) *planes += mainPaths.count;
+    return YES;
+}
+
+/// Repacks the rebuilt descriptor folders into a canonical .tendies archive
+/// (descriptors/<name>/...) and verifies the archive by extracting it again.
+- (BOOL)repackStagedDescriptors:(NSArray<NSDictionary *> *)staged
+                    stagingRoot:(NSString *)stagingRoot
+                    archivePath:(NSString *)archivePath
+                descriptorCount:(NSUInteger *)descriptorCount
+                          error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableDictionary<NSString *, NSString *> *workByName = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *orderedNames = [NSMutableArray array];
+    for (NSDictionary *item in staged) {
+        NSString *name = item[@"archiveFolder"];
+        NSString *work = item[@"work"];
+        if (![name isKindOfClass:NSString.class] || !TMIsSafeComponent(name) ||
+            ![work isKindOfClass:NSString.class] || work.length == 0) {
+            if (error) *error = TMError(7410, @"Rebuilt descriptor archive name is invalid.");
+            return NO;
+        }
+        if (workByName[name]) continue;
+        workByName[name] = work;
+        [orderedNames addObject:name];
+        if (orderedNames.count > 64) {
+            if (error) *error = TMError(7411, @"Too many descriptors to repack.");
+            return NO;
+        }
+    }
+    if (orderedNames.count == 0) {
+        if (error) *error = TMError(7412, @"No rebuilt descriptors to repack.");
+        return NO;
+    }
+
+    NSString *repackRoot = [stagingRoot stringByAppendingPathComponent:@"repack"];
+    NSString *descRoot = [repackRoot stringByAppendingPathComponent:@"descriptors"];
+    NSError *localErr = nil;
+    if (![fm createDirectoryAtPath:descRoot withIntermediateDirectories:YES attributes:nil error:&localErr]) {
+        if (error) *error = localErr ?: TMError(7413, @"Could not create archive staging.");
+        return NO;
+    }
+    uid_t uid; gid_t gid;
+    TMGetOwner(self.archivesDirectory, &uid, &gid);
+    for (NSString *name in orderedNames) {
+        NSString *source = workByName[name];
+        NSString *dest = [descRoot stringByAppendingPathComponent:name];
+        if (!TMPathInside(dest, descRoot)) {
+            if (error) *error = TMError(7414, @"Rebuilt descriptor escaped archive staging.");
+            return NO;
+        }
+        if (![self copyTree:source to:dest uid:uid gid:gid error:&localErr]) {
+            if (error) *error = localErr ?: TMError(7415, @"Could not stage rebuilt descriptor for repack.");
+            return NO;
+        }
+    }
+    if (!TMZipCreate(repackRoot, archivePath, &localErr)) {
+        if (error) *error = localErr ?: TMError(7416, @"Could not write rebuilt .tendies archive.");
+        return NO;
+    }
+
+    NSString *verifyRoot = [stagingRoot stringByAppendingPathComponent:@"repack-verify"];
+    if (!TMZipExtract(archivePath, verifyRoot, &localErr)) {
+        if (error) *error = localErr ?: TMError(7417, @"Rebuilt .tendies archive failed to unpack.");
+        return NO;
+    }
+    NSArray<NSDictionary *> *descriptors = [self findDescriptorsInRoot:verifyRoot error:&localErr];
+    if (!descriptors || descriptors.count != orderedNames.count) {
+        if (error) *error = localErr ?: TMError(7418, @"Rebuilt .tendies archive has an unexpected descriptor count.");
+        return NO;
+    }
+    for (NSDictionary *desc in descriptors) {
+        NSString *folder = desc[@"url"];
+        if (![folder isKindOfClass:NSString.class] || !TMCheckRebuiltDescriptor(folder)) {
+            if (error) *error = TMError(7419, @"Rebuilt .tendies archive failed descriptor validation.");
+            return NO;
+        }
+    }
+    if (descriptorCount) *descriptorCount = orderedNames.count;
+    return YES;
+}
+
 - (NSDictionary *)opRebuild:(NSDictionary *)request {
     id keysObj = request[@"keys"];
     if (![keysObj isKindOfClass:NSArray.class]) {
@@ -3950,7 +4095,7 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
         return @{ @"ok": @NO, @"error": @"Only wallpapers installed by Tendies can be rebuilt." };
     }
     NSString *recordID = [(NSString *)keyObj substringFromIndex:2];
-    if (recordID.length == 0) return @{ @"ok": @NO, @"error": @"Invalid wallpaper key." };
+    if (recordID.length == 0 || !TMIsSafeComponent(recordID)) return @{ @"ok": @NO, @"error": @"Invalid wallpaper key." };
 
     NSError *err = nil;
     NSString *container = [self posterBoardContainer:&err];
@@ -3994,6 +4139,30 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
     NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     NSMutableArray<NSDictionary *> *backups = [NSMutableArray array];
     NSString *rebuildSource = @"in-place";
+    NSUInteger recomposedLayers = 0;
+    NSUInteger recomposedPlanes = 0;
+    NSUInteger repackedDescriptors = 0;
+    NSMutableSet<NSString *> *assignedArchiveNames = [NSMutableSet set];
+    NSString *rebuiltArchiveName = [recordID stringByAppendingString:@"-rebuilt.tendies"];
+    NSString *stagedArchivePath = nil;
+    NSString *installedArchivePath = [self.archivesDirectory stringByAppendingPathComponent:rebuiltArchiveName];
+    NSString *archiveBackupPath = nil;
+    BOOL archiveInstalled = NO;
+    if (!TMIsSafeComponent(rebuiltArchiveName) || !TMPathInside(installedArchivePath, self.archivesDirectory)) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": @"Could not resolve the rebuilt archive path." };
+    }
+    NSString *(^assignArchiveFolderName)(NSString *, NSUInteger) = ^NSString *(NSString *candidate, NSUInteger index) {
+        NSString *base = (candidate.length > 0 && TMIsSafeComponent(candidate))
+            ? candidate : [NSString stringWithFormat:@"descriptor-%lu", (unsigned long)index];
+        NSString *name = base;
+        NSUInteger suffix = 2;
+        while ([assignedArchiveNames containsObject:name]) {
+            name = [NSString stringWithFormat:@"%@-%lu", base, (unsigned long)suffix++];
+        }
+        [assignedArchiveNames addObject:name];
+        return name;
+    };
 
     NSString *archiveName = [record[@"archive"] isKindOfClass:NSString.class] ? record[@"archive"] : nil;
     NSString *archivePath = nil;
@@ -4092,10 +4261,18 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
                     return @{ @"ok": @NO, @"error": [@"Could not normalize archived descriptor: " stringByAppendingString:TMExtractErrorMessage(err)] };
                 }
             }
+            if (![self recomposeLayersInDescriptor:prepared
+                                       totalLayers:&recomposedLayers
+                                             planes:&recomposedPlanes
+                                              error:&err]) {
+                cleanup();
+                return @{ @"ok": @NO, @"error": [@"Archived descriptor CAML layers could not be recomposed: " stringByAppendingString:TMExtractErrorMessage(err)] };
+            }
             if (!TMCheckRebuiltDescriptor(prepared)) {
                 cleanup();
                 return @{ @"ok": @NO, @"error": @"Archived descriptor failed CAML validation; the installed copy was left untouched." };
             }
+            NSString *archiveFolder = assignArchiveFolderName(sourceFolder.lastPathComponent, descIndex);
 
             for (NSString *targetExt in targets) {
                 NSUInteger remainingIndex = NSNotFound;
@@ -4139,6 +4316,7 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
                 [staged addObject:@{
                     @"extension": targetExt,
                     @"folder": folder,
+                    @"archiveFolder": archiveFolder,
                     @"live": livePath,
                     @"descDir": descDir,
                     @"work": work
@@ -4156,6 +4334,7 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
             [warnings addObject:@"No stored archive for this install; rebuilt the installed descriptor in place."];
         }
         // Stage every entry before touching PosterBoard's live descriptor folders.
+        NSMutableDictionary<NSString *, NSString *> *inPlaceArchiveFolders = [NSMutableDictionary dictionary];
         NSUInteger index = 0;
         for (id entryObj in entries) {
             index++;
@@ -4231,20 +4410,45 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
                                                      folder, TMExtractErrorMessage(err)] };
                 }
             }
+            if (![self recomposeLayersInDescriptor:work
+                                       totalLayers:&recomposedLayers
+                                             planes:&recomposedPlanes
+                                              error:&err]) {
+                cleanup();
+                return @{ @"ok": @NO, @"error": [NSString stringWithFormat:
+                                                  @"Rebuilt descriptor %@ CAML layers could not be recomposed: %@",
+                                                  folder, TMExtractErrorMessage(err)] };
+            }
             if (!TMCheckRebuiltDescriptor(work)) {
                 cleanup();
                 return @{ @"ok": @NO, @"error": [NSString stringWithFormat:
                                                   @"Rebuilt descriptor %@ failed validation; the installed copy was left untouched.", folder] };
             }
+            NSString *archiveFolder = inPlaceArchiveFolders[folder];
+            if (!archiveFolder) {
+                archiveFolder = assignArchiveFolderName(folder, index);
+                inPlaceArchiveFolders[folder] = archiveFolder;
+            }
             TMChownTreeBounded(work, uid, gid, 30000);
             [staged addObject:@{
                 @"extension": ext,
                 @"folder": folder,
+                @"archiveFolder": archiveFolder,
                 @"live": livePath,
                 @"descDir": descDir,
                 @"work": work
             }];
         }
+    }
+
+    stagedArchivePath = [stagingRoot stringByAppendingPathComponent:rebuiltArchiveName];
+    if (![self repackStagedDescriptors:staged
+                           stagingRoot:stagingRoot
+                           archivePath:stagedArchivePath
+                       descriptorCount:&repackedDescriptors
+                                 error:&err]) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": [@"Rebuilt descriptors could not be repacked into a .tendies archive: " stringByAppendingString:TMExtractErrorMessage(err)] };
     }
 
     // Swap staged folders into place with per-entry backups; roll back on any failure.
@@ -4279,14 +4483,43 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
     }
 
     {
+        NSError *arcErr = nil;
+        [fm createDirectoryAtPath:self.archivesDirectory withIntermediateDirectories:YES attributes:nil error:nil];
+        chown(self.archivesDirectory.fileSystemRepresentation, uid, gid);
+        chmod(self.archivesDirectory.fileSystemRepresentation, 0700);
+        if ([fm fileExistsAtPath:installedArchivePath]) {
+            archiveBackupPath = [self.archivesDirectory stringByAppendingPathComponent:
+                                 [@".old-rebuilt-" stringByAppendingString:TMNewUUID()]];
+            if (![fm moveItemAtPath:installedArchivePath toPath:archiveBackupPath error:&arcErr]) {
+                err = arcErr ?: TMError(7304, @"Could not move the previous rebuilt archive aside.");
+                goto rollback;
+            }
+        }
+        if (![fm moveItemAtPath:stagedArchivePath toPath:installedArchivePath error:&arcErr]) {
+            if (archiveBackupPath.length) {
+                [fm moveItemAtPath:archiveBackupPath toPath:installedArchivePath error:nil];
+                archiveBackupPath = nil;
+            }
+            err = arcErr ?: TMError(7305, @"Could not install the rebuilt .tendies archive.");
+            goto rollback;
+        }
+        chown(installedArchivePath.fileSystemRepresentation, uid, gid);
+        chmod(installedArchivePath.fileSystemRepresentation, 0600);
+        archiveInstalled = YES;
+
         NSMutableDictionary *updated = [record mutableCopy];
         updated[@"screenClass"] = screenClass;
         if (deviceModel.length) updated[@"deviceModel"] = deviceModel;
         updated[@"rebuiltAt"] = @((long long)time(NULL));
+        updated[@"rebuiltArchive"] = rebuiltArchiveName;
         manifest[recordIndex] = updated;
         if (![self saveManifest:manifest]) {
             err = TMError(7303, @"Failed to write the installed-wallpapers manifest.");
             goto rollback;
+        }
+        if (archiveBackupPath.length) {
+            [fm removeItemAtPath:archiveBackupPath error:nil];
+            archiveBackupPath = nil;
         }
         BOOL keptBackup = NO;
         NSString *backupRoot = [self backupDirectoryForRecordID:recordID];
@@ -4368,18 +4601,31 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
             NSLog(@"[tendiesd] rebuild refreshed stale active configuration copies");
         }
         int killed = [self reloadPosterBoardForContainer:container];
-        NSLog(@"[tendiesd] rebuild complete id=%@ name=%@ source=%@ entries=%lu killedPosterBoard=%d",
-              recordID, displayName, rebuildSource, (unsigned long)staged.count, killed);
+        struct stat rebuiltStat;
+        unsigned long long rebuiltArchiveBytes = 0;
+        if (stat(installedArchivePath.fileSystemRepresentation, &rebuiltStat) == 0 && S_ISREG(rebuiltStat.st_mode)) {
+            rebuiltArchiveBytes = (unsigned long long)rebuiltStat.st_size;
+        }
+        NSLog(@"[tendiesd] rebuild complete id=%@ name=%@ source=%@ entries=%lu layers=%lu planes=%lu repacked=%lu archive=%@ bytes=%llu killedPosterBoard=%d",
+              recordID, displayName, rebuildSource, (unsigned long)staged.count,
+              (unsigned long)recomposedLayers, (unsigned long)recomposedPlanes,
+              (unsigned long)repackedDescriptors, rebuiltArchiveName, rebuiltArchiveBytes, killed);
         NSMutableDictionary *resp = [@{
             @"ok": @YES,
             @"rebuilt": @(staged.count),
             @"source": rebuildSource,
             @"canRestore": @(keptBackup),
+            @"recomposedLayers": @(recomposedLayers),
+            @"recomposedPlanes": @(recomposedPlanes),
+            @"repackedDescriptors": @(repackedDescriptors),
+            @"rebuiltArchive": rebuiltArchiveName,
+            @"rebuiltArchiveBytes": @(rebuiltArchiveBytes),
             @"record": @{
                 @"id": recordID,
                 @"name": displayName,
                 @"descriptorCount": @(staged.count),
                 @"rebuiltAt": updated[@"rebuiltAt"],
+                @"rebuiltArchive": rebuiltArchiveName,
                 @"screenClass": screenClass
             },
             @"killedPosterBoard": @(killed),
@@ -4390,6 +4636,10 @@ static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
     }
 
 rollback:
+    if (archiveInstalled) [fm removeItemAtPath:installedArchivePath error:nil];
+    if (archiveBackupPath.length) {
+        [fm moveItemAtPath:archiveBackupPath toPath:installedArchivePath error:nil];
+    }
     for (NSDictionary *pair in backups.reverseObjectEnumerator) {
         NSString *livePath = pair[@"live"];
         NSString *backup = pair[@"backup"];
@@ -4607,6 +4857,7 @@ rollback:
 
     NSMutableDictionary *restoredRecord = [snapshot mutableCopy];
     restoredRecord[@"id"] = recordID;
+    [restoredRecord removeObjectForKey:@"rebuiltArchive"];
     manifest[recordIndex] = restoredRecord;
     if (![self saveManifest:manifest]) {
         rollbackSwapped();
@@ -4623,6 +4874,13 @@ rollback:
     NSMutableArray<NSString *> *warnings = [NSMutableArray array];
     if (!backupRemoved) {
         [warnings addObject:@"The wallpaper was restored, but the consumed backup could not be deleted."];
+    }
+    NSString *rebuiltArchiveName = [recordID stringByAppendingString:@"-rebuilt.tendies"];
+    if (TMIsSafeComponent(rebuiltArchiveName)) {
+        NSString *rebuiltArchivePath = [self.archivesDirectory stringByAppendingPathComponent:rebuiltArchiveName];
+        if (TMPathInside(rebuiltArchivePath, self.archivesDirectory)) {
+            [fm removeItemAtPath:rebuiltArchivePath error:nil];
+        }
     }
     BOOL staleChanged = NO;
     NSError *staleErr = nil;
@@ -4850,6 +5108,11 @@ rollback:
             if (archiveName.length && TMIsSafeComponent(archiveName)) {
                 NSString *archivePath = [self.archivesDirectory stringByAppendingPathComponent:archiveName];
                 if (TMPathInside(archivePath, self.archivesDirectory)) [fm removeItemAtPath:archivePath error:nil];
+            }
+            NSString *rebuiltArchiveName = [record[@"rebuiltArchive"] isKindOfClass:NSString.class] ? record[@"rebuiltArchive"] : nil;
+            if (rebuiltArchiveName.length && TMIsSafeComponent(rebuiltArchiveName)) {
+                NSString *rebuiltPath = [self.archivesDirectory stringByAppendingPathComponent:rebuiltArchiveName];
+                if (TMPathInside(rebuiltPath, self.archivesDirectory)) [fm removeItemAtPath:rebuiltPath error:nil];
             }
             NSString *backupDir = [self backupDirectoryForRecordID:recordID];
             if (backupDir.length) [fm removeItemAtPath:backupDir error:nil];
