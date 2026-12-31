@@ -727,9 +727,10 @@ static bool tm_err(char *error, size_t n, const char *fmt, const char *a) {
     return false;
 }
 
-bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
-                       double expected_w, double expected_h,
-                       char *error, size_t error_size) {
+static bool tm_validate_doc(const TMCamlDoc *doc, const char *ca_dir,
+                            double expected_w, double expected_h,
+                            bool require_states,
+                            char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!doc || !doc->root) return tm_err(error, error_size, "invalid CAML document%s", "");
     if (strcmp(doc->root->name, "caml") != 0) return tm_err(error, error_size, "root element is %s, expected caml", doc->root->name);
@@ -805,7 +806,7 @@ bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
         }
     }
     free((void *)stack);
-    if (ok) {
+    if (ok && require_states) {
         if (!has_locked || !has_unlock || !has_sleep)
             ok = tm_err(error, error_size, "missing standard Locked/Unlock/Sleep state%s", "");
         else if (!has_trans)
@@ -822,6 +823,18 @@ bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
     free(layers.v);
     tm_strvec_free(&ids);
     return ok;
+}
+
+bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
+                       double expected_w, double expected_h,
+                       char *error, size_t error_size) {
+    return tm_validate_doc(doc, ca_dir, expected_w, expected_h, true, error, error_size);
+}
+
+bool TMCamlValidateStructure(const TMCamlDoc *doc, const char *ca_dir,
+                             double expected_w, double expected_h,
+                             char *error, size_t error_size) {
+    return tm_validate_doc(doc, ca_dir, expected_w, expected_h, false, error, error_size);
 }
 
 bool TMCamlValidatePath(const char *caml_path, const char *ca_dir,
@@ -1040,7 +1053,7 @@ char *TMCamlRecomposeXML(const TMCamlDoc *doc, const char *ca_dir,
         tm_err(error, error_size, "recomposed CAML layers changed coordinates or geometry%s", "");
         return NULL;
     }
-    if (!TMCamlValidateDoc(rebuilt, ca_dir, expected_w, expected_h, error, error_size)) {
+    if (!TMCamlValidateStructure(rebuilt, ca_dir, expected_w, expected_h, error, error_size)) {
         TMCamlFree(rebuilt);
         free(b.p);
         tm_layer_vec_free(&original);
