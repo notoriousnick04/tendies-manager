@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.21 (build 31)**, manifest schema 14.
+Current release: **1.4.22 (build 32)**, manifest schema 16.
 
 ## Install (Sileo)
 
@@ -27,7 +27,7 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard and the CollectionsPoster extension so the active lock screen refreshes immediately. Install and remove no longer call `IPSettingsUtilities -setLanguage:` automatically; that heavy locale refresh now runs only when you explicitly tap **Refresh Collections**. Respring `SIGKILL`s SpringBoard first (launchd restarts it immediately) and falls back to `launchctl kickstart -k`; both the method and elapsed time are logged. If a wallpaper does not appear under **Add New Wallpaper → Collections**, tap **Refresh Collections** in the `…` menu or reboot.
 4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Diagnostics, Auto Report (`<status>`)…, Send Logs to Dev…, Remove All Installed, Refresh Collections, and Respring. Community installs show byte progress while downloading.
 
-## Manifest migration (schema 14)
+## Manifest migration (schema 16)
 
 Older 1.4.x installs are repaired automatically on the next request:
 
@@ -42,6 +42,8 @@ Older 1.4.x installs are repaired automatically on the next request:
 - **Schema 12** — relocates full-screen opaque Floating-plane backdrop layers into the Background plane in managed Collections descriptors, restoring the lock-screen clock when the Floating backdrop covers it (Checkr1n).
 - **Schema 13** — applies the same Floating-plane relocation to each poster's per-poster configuration copy (`configurations/<UUID>/versions/<n>/contents/…`), which is what PosterBoard actually renders, and restarts CollectionsPoster so the live lock screen updates without a manual respring.
 - **Schema 14** — extends the Floating-plane relocation to full-canvas opaque image layers (not just solid `backgroundColor` layers), copies their referenced assets into the Background plane, and carries their state setters and transitions across so lock/unlock opacity behavior is preserved (OppoFindX7Ultra). Transparent Floating artwork stays in Floating.
+- **Schema 15** — backports CAPlayground/iOS 26 `ParameterizedCA` `<style>` blocks to classic iOS 18 `LayeredAnimation` states: `wallpaperPropertyGroups` become `Locked`/`Unlock`/`Sleep` `LKStateSetValue` entries per layer `id`, `wallpaperParallaxGroups` bake the neutral `mapMinTo`/`mapMaxTo` midpoint into the parallax layers, the `floating` subtree is split into the `Chip_Floating` plane with its assets, CAPlayground `<p>` animation tags become `<animation>`, sepia filter intensity is clamped, and `<style>` plus iOS 26 parallax `<animations>` blocks are removed. Also reapplies the backport to active configuration copies (spiderman / Marble / Lavender packs).
+- **Schema 16** — refreshes a selected configuration copy whose descriptor identifier no longer exists after remove/reinstall or descriptor re-keying. Matches the configuration's wallpaper display name and bundle set to the single managed descriptor that fits, swaps in the descriptor's newest contents atomically, and updates the configuration's descriptor identifier. Also runs after install and on Refresh Collections.
 
 Any migration failure leaves the manifest schema at the last completed stage so the next request retries.
 
