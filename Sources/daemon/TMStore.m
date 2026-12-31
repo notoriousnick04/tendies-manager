@@ -12,7 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.28";
+NSString *const TMDaemonVersion = @"1.4.29";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
@@ -3829,6 +3829,303 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     return resp;
 }
 
+#pragma mark - Rebuild
+
+static BOOL TMCheckRebuiltDescriptor(NSString *folder) {
+    NSArray<NSString *> *versions = TMNumericSubdirectories([folder stringByAppendingPathComponent:@"versions"]);
+    if (versions.count == 0) return NO;
+    NSUInteger versionSeen = 0;
+    NSUInteger planes = 0;
+    for (NSString *ver in versions) {
+        if (++versionSeen > 4) break;
+        NSString *contents = [[[folder stringByAppendingPathComponent:@"versions"]
+                               stringByAppendingPathComponent:ver]
+                              stringByAppendingPathComponent:@"contents"];
+        if (!TMIsDirectory(contents)) continue;
+        NSUInteger bundleSeen = 0;
+        for (NSString *bundle in TMWallpaperBundlesInContents(contents)) {
+            if (++bundleSeen > 64) break;
+            id plist = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+            if (![plist isKindOfClass:NSDictionary.class]) return NO;
+            NSMutableOrderedSet<NSString *> *planeNames = [NSMutableOrderedSet orderedSet];
+            id assetsObj = ((NSDictionary *)plist)[@"assets"];
+            if ([assetsObj isKindOfClass:NSDictionary.class]) {
+                for (id groupKey in (NSDictionary *)assetsObj) {
+                    id groupObj = ((NSDictionary *)assetsObj)[groupKey];
+                    if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+                    for (id variantKey in (NSDictionary *)groupObj) {
+                        id variantObj = ((NSDictionary *)groupObj)[variantKey];
+                        if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+                        NSDictionary *variant = variantObj;
+                        id bgObj = variant[@"backgroundAnimationFileName"];
+                        if ([bgObj isKindOfClass:NSString.class] && TMIsSafeComponent(bgObj)) [planeNames addObject:bgObj];
+                        id flObj = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+                        if ([flObj isKindOfClass:NSString.class] && TMIsSafeComponent(flObj)) [planeNames addObject:flObj];
+                    }
+                }
+            }
+            if (planeNames.count == 0 && TMIsDirectory([bundle stringByAppendingPathComponent:@"wallpaper.ca"])) {
+                [planeNames addObject:@"wallpaper"];
+            }
+            for (NSString *plane in planeNames) {
+                if (++planes > 128) return planes > 0;
+                NSString *caDir = [plane isEqualToString:@"wallpaper"]
+                    ? [bundle stringByAppendingPathComponent:@"wallpaper.ca"]
+                    : [bundle stringByAppendingPathComponent:
+                       ([plane hasSuffix:@".ca"] ? plane : [plane stringByAppendingPathExtension:@"ca"])];
+                NSString *mainPath = [caDir stringByAppendingPathComponent:@"main.caml"];
+                NSData *data = [NSData dataWithContentsOfFile:mainPath
+                                                      options:NSDataReadingMappedIfSafe
+                                                        error:nil];
+                if (data.length == 0 || data.length > 32ULL * 1024ULL * 1024ULL) return NO;
+                TMCamlDoc *doc = TMCamlParse((const char *)data.bytes, data.length);
+                if (!doc) return NO;
+                TMCamlFree(doc);
+            }
+        }
+    }
+    return planes > 0;
+}
+
+- (NSDictionary *)opRebuild:(NSDictionary *)request {
+    id keysObj = request[@"keys"];
+    if (![keysObj isKindOfClass:NSArray.class]) {
+        id keyObj = request[@"key"];
+        keysObj = [keyObj isKindOfClass:NSString.class] ? @[ keyObj ] : nil;
+    }
+    if (![keysObj isKindOfClass:NSArray.class] || ((NSArray *)keysObj).count == 0) {
+        return @{ @"ok": @NO, @"error": @"No wallpaper key was given." };
+    }
+    NSArray *keys = keysObj;
+    if (keys.count > 1) {
+        return @{ @"ok": @NO, @"error": @"Rebuild handles one installed wallpaper at a time." };
+    }
+    id keyObj = keys.firstObject;
+    if (![keyObj isKindOfClass:NSString.class] || ![((NSString *)keyObj) hasPrefix:@"m:"]) {
+        return @{ @"ok": @NO, @"error": @"Only wallpapers installed by Tendies can be rebuilt." };
+    }
+    NSString *recordID = [(NSString *)keyObj substringFromIndex:2];
+    if (recordID.length == 0) return @{ @"ok": @NO, @"error": @"Invalid wallpaper key." };
+
+    NSError *err = nil;
+    NSString *container = [self posterBoardContainer:&err];
+    if (!container) return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
+    NSString *extRoot = [self extensionsRootForContainer:container];
+    if (!TMIsDirectory(extRoot)) {
+        return @{ @"ok": @NO, @"error": @"PosterBoard's extension store is missing." };
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *manifest = [self loadManifest];
+    NSInteger recordIndex = NSNotFound;
+    for (NSInteger i = 0; i < (NSInteger)manifest.count; i++) {
+        if ([manifest[i][@"id"] isEqual:recordID]) { recordIndex = i; break; }
+    }
+    if (recordIndex == NSNotFound) {
+        return @{ @"ok": @NO, @"error": @"That wallpaper is no longer installed." };
+    }
+    NSDictionary *record = manifest[recordIndex];
+    NSString *displayName = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : @"Wallpaper";
+    NSArray *entries = [record[@"entries"] isKindOfClass:NSArray.class] ? record[@"entries"] : @[];
+    if (entries.count == 0) return @{ @"ok": @NO, @"error": @"That wallpaper has no descriptor files to rebuild." };
+    if (entries.count > 64) return @{ @"ok": @NO, @"error": @"Too many descriptor entries for one wallpaper." };
+
+    NSString *screenClass = [self resolvedScreenClassForRequest:request updateCache:YES];
+    NSString *deviceModel = [self resolvedDeviceModelForRequest:request updateCache:NO];
+    if (!TMIsValidScreenClass(screenClass)) {
+        return @{ @"ok": @NO, @"error": @"Could not determine this device's screen class." };
+    }
+    uid_t uid; gid_t gid;
+    TMGetOwner(container, &uid, &gid);
+
+    NSString *stagingRoot = [self.tmpDirectory stringByAppendingPathComponent:
+                             [@"rebuild-" stringByAppendingString:TMNewUUID()]];
+    if (![fm createDirectoryAtPath:stagingRoot withIntermediateDirectories:YES attributes:nil error:&err]) {
+        return @{ @"ok": @NO, @"error": [@"Could not create rebuild staging: " stringByAppendingString:TMExtractErrorMessage(err)] };
+    }
+    void (^cleanup)(void) = ^{ [fm removeItemAtPath:stagingRoot error:nil]; };
+
+    NSMutableSet<NSString *> *usedIDs = [self collectDescriptorIdentifiersInExtensionsRoot:extRoot];
+    NSMutableArray *staged = [NSMutableArray array];
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *backups = [NSMutableArray array];
+
+    // Stage every entry before touching PosterBoard's live descriptor folders.
+    NSUInteger index = 0;
+    for (id entryObj in entries) {
+        index++;
+        if (![entryObj isKindOfClass:NSDictionary.class]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The manifest entry is malformed." };
+        }
+        NSDictionary *entry = entryObj;
+        NSString *ext = entry[@"extension"];
+        NSString *folder = entry[@"folder"];
+        if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class] ||
+            !TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": @"The manifest entry has an invalid extension or folder." };
+        }
+        NSString *descDir = [[extRoot stringByAppendingPathComponent:ext]
+                             stringByAppendingPathComponent:@"descriptors"];
+        NSString *livePath = [descDir stringByAppendingPathComponent:folder];
+        if (!TMPathInside(livePath, descDir) || !TMIsDirectory(livePath)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Descriptor folder %@ is missing.", folder] };
+        }
+        if (!TMIsDirectory([extRoot stringByAppendingPathComponent:ext])) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Target extension %@ is not installed on this device.", ext] };
+        }
+        NSString *work = [stagingRoot stringByAppendingPathComponent:
+                          [NSString stringWithFormat:@"entry-%lu", (unsigned long)index]];
+        NSError *copyErr = nil;
+        if (![self copyTree:livePath to:work uid:uid gid:gid error:&copyErr]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Could not stage %@: %@",
+                                             folder, TMExtractErrorMessage(copyErr)] };
+        }
+        NSString *oldID = [self numericDescriptorIDInFolder:work];
+        NSString *newID = nil;
+        if (oldID) {
+            newID = [self freshDescriptorIDAvoiding:usedIDs];
+            if (!newID) {
+                cleanup();
+                return @{ @"ok": @NO, @"error": @"Could not allocate a fresh descriptor identifier." };
+            }
+            [usedIDs addObject:newID];
+            if (![self rewriteIdentifiersInFolder:work newID:newID]) {
+                cleanup();
+                return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Could not re-key descriptor %@.", folder] };
+            }
+        }
+        BOOL adapted = NO;
+        if (![self adaptScreenClassInFolder:work
+                                targetClass:screenClass
+                                deviceModel:deviceModel
+                                 oldClasses:nil
+                                    changed:&adapted
+                                      error:&err]) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Could not adapt %@: %@",
+                                             folder, TMExtractErrorMessage(err)] };
+        }
+        if ([ext isEqualToString:kExtCollections] || [ext isEqualToString:kExtCollectionsModern]) {
+            NSSet<NSString *> *skipPaths = [self managedDescriptorPathsFromRecords:manifest
+                                                                     extensionsRoot:extRoot];
+            BOOL normalized = NO;
+            if (![self normalizeCollectionsDescriptorAtPath:work
+                                                displayName:displayName
+                                        fallbackScreenClass:screenClass
+                                              skipPaths:skipPaths
+                                             extensionsRoot:extRoot
+                                                    changed:&normalized
+                                                      error:&err]) {
+                cleanup();
+                return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Could not normalize %@: %@",
+                                                 folder, TMExtractErrorMessage(err)] };
+            }
+        }
+        if (!TMCheckRebuiltDescriptor(work)) {
+            cleanup();
+            return @{ @"ok": @NO, @"error": [NSString stringWithFormat:
+                                              @"Rebuilt descriptor %@ failed validation; the installed copy was left untouched.", folder] };
+        }
+        TMChownTreeBounded(work, uid, gid, 30000);
+        [staged addObject:@{
+            @"extension": ext,
+            @"folder": folder,
+            @"live": livePath,
+            @"descDir": descDir,
+            @"work": work
+        }];
+    }
+
+    // Swap staged folders into place with per-entry backups; roll back on any failure.
+    for (NSDictionary *item in staged) {
+        NSString *livePath = item[@"live"];
+        NSString *descDir = item[@"descDir"];
+        NSString *work = item[@"work"];
+        if (!TMPathInside(livePath, descDir) || !TMPathInside(work, stagingRoot)) {
+            err = TMError(7300, @"Rebuild path escaped its descriptor store.");
+            goto rollback;
+        }
+        NSString *backup = [descDir stringByAppendingPathComponent:
+                            [@".rebuild-old-" stringByAppendingString:TMNewUUID()]];
+        NSError *mvErr = nil;
+        if (![fm moveItemAtPath:livePath toPath:backup error:&mvErr]) {
+            err = mvErr ?: TMError(7301, @"Could not move %@ aside.", item[@"folder"]);
+            goto rollback;
+        }
+        if (![fm moveItemAtPath:work toPath:livePath error:&mvErr]) {
+            [fm moveItemAtPath:backup toPath:livePath error:nil];
+            err = mvErr ?: TMError(7302, @"Could not install rebuilt %@.", item[@"folder"]);
+            goto rollback;
+        }
+        chown(livePath.fileSystemRepresentation, uid, gid);
+        chmod(livePath.fileSystemRepresentation, 0755);
+        [backups addObject:@{ @"live": livePath, @"backup": backup }];
+    }
+
+    {
+        NSMutableDictionary *updated = [record mutableCopy];
+        updated[@"screenClass"] = screenClass;
+        if (deviceModel.length) updated[@"deviceModel"] = deviceModel;
+        updated[@"rebuiltAt"] = @((long long)time(NULL));
+        manifest[recordIndex] = updated;
+        if (![self saveManifest:manifest]) {
+            err = TMError(7303, @"Failed to write the installed-wallpapers manifest.");
+            goto rollback;
+        }
+        for (NSDictionary *pair in backups) {
+            [fm removeItemAtPath:pair[@"backup"] error:nil];
+        }
+        cleanup();
+
+        NSString *extErrors = nil;
+        BOOL staleChanged = NO;
+        NSError *staleErr = nil;
+        if (![self refreshStaleConfigurationsForRecords:manifest
+                                         extensionsRoot:extRoot
+                                                changed:&staleChanged
+                                                  error:&staleErr]) {
+            extErrors = TMExtractErrorMessage(staleErr);
+            [warnings addObject:[@"Could not refresh a stale active poster configuration: " stringByAppendingString:extErrors ?: @"unknown error"]];
+        } else if (staleChanged) {
+            NSLog(@"[tendiesd] rebuild refreshed stale active configuration copies");
+        }
+        int killed = [self reloadPosterBoardForContainer:container];
+        NSLog(@"[tendiesd] rebuild complete id=%@ name=%@ entries=%lu killedPosterBoard=%d",
+              recordID, displayName, (unsigned long)staged.count, killed);
+        NSMutableDictionary *resp = [@{
+            @"ok": @YES,
+            @"rebuilt": @(staged.count),
+            @"record": @{
+                @"id": recordID,
+                @"name": displayName,
+                @"descriptorCount": @(staged.count),
+                @"rebuiltAt": updated[@"rebuiltAt"],
+                @"screenClass": screenClass
+            },
+            @"killedPosterBoard": @(killed),
+            @"respringRequired": @(killed == 0)
+        } mutableCopy];
+        if (warnings.count) resp[@"warnings"] = warnings;
+        return resp;
+    }
+
+rollback:
+    for (NSDictionary *pair in backups.reverseObjectEnumerator) {
+        NSString *livePath = pair[@"live"];
+        NSString *backup = pair[@"backup"];
+        [fm removeItemAtPath:livePath error:nil];
+        [fm moveItemAtPath:backup toPath:livePath error:nil];
+    }
+    cleanup();
+    return @{ @"ok": @NO,
+              @"error": [NSString stringWithFormat:@"Rebuild failed and rolled back: %@",
+                         err ? TMExtractErrorMessage(err) : @"unknown error"] };
+}
+
 #pragma mark - List
 
 - (NSString *)uniqueLabelsForExtensions:(NSSet<NSString *> *)extensions {
@@ -4170,6 +4467,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if ([op isEqualToString:@"probe"]) return [self opProbe:request];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
+            if ([op isEqualToString:@"rebuild"]) return [self opRebuild:request];
             if ([op isEqualToString:@"reset"]) return [self opReset:request];
             if ([op isEqualToString:@"respring"]) return [self opRespring];
             return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Unknown op: %@", op] };
