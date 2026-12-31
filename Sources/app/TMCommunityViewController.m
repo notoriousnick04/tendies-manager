@@ -166,7 +166,9 @@ static UIImage *TMCommunityPlaceholderImage(void) {
 - (void)configureWithWallpaper:(TMCommunityWallpaper *)wallpaper installed:(BOOL)installed {
     [self stopLoadingPreview];
     self.nameLabel.text = wallpaper.name;
-    self.creatorLabel.text = [NSString stringWithFormat:@"by %@", wallpaper.creator];
+    NSString *creator = wallpaper.creator.length ? wallpaper.creator : @"unknown";
+    NSString *source = wallpaper.sourceName.length ? wallpaper.sourceName : @"Community";
+    self.creatorLabel.text = [NSString stringWithFormat:@"%@ · %@", creator, source];
     self.installedBadge.hidden = !installed;
     self.playBadge.hidden = (wallpaper.previewURL == nil);
     self.previewView.image = TMCommunityPlaceholderImage();
@@ -248,6 +250,7 @@ static UIImage *TMCommunityPlaceholderImage(void) {
 @property (nonatomic, strong) UIRefreshControl *refreshControl;
 @property (nonatomic, strong) UISearchController *searchController;
 @property (nonatomic, strong) UISegmentedControl *filterControl;
+@property (nonatomic, copy) NSArray<NSDictionary<NSString *, NSString *> *> *catalogSources;
 @property (nonatomic, strong) UIView *emptyContainer;
 @property (nonatomic, strong) UIImageView *emptyIconView;
 @property (nonatomic, strong) UIActivityIndicatorView *emptySpinner;
@@ -303,7 +306,13 @@ static UIImage *TMCommunityPlaceholderImage(void) {
     [self.refreshControl addTarget:self action:@selector(fetchCatalog) forControlEvents:UIControlEventValueChanged];
     self.collectionView.refreshControl = self.refreshControl;
 
-    self.filterControl = [[UISegmentedControl alloc] initWithItems:@[ @"All", @"Installed" ]];
+    self.catalogSources = self.catalog.sources ?: @[];
+    NSMutableArray<NSString *> *filterItems = [NSMutableArray arrayWithObjects:@"All", @"Installed", nil];
+    for (NSDictionary<NSString *, NSString *> *source in self.catalogSources) {
+        NSString *name = source[@"name"];
+        if (name.length) [filterItems addObject:name];
+    }
+    self.filterControl = [[UISegmentedControl alloc] initWithItems:filterItems];
     self.filterControl.translatesAutoresizingMaskIntoConstraints = NO;
     self.filterControl.selectedSegmentIndex = 0;
     self.filterControl.selectedSegmentTintColor = [TMTheme accentColor];
@@ -499,17 +508,25 @@ static UIImage *TMCommunityPlaceholderImage(void) {
 - (void)applyFilter {
     NSString *query = self.searchController.searchBar.text;
     query = [query stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    BOOL installedOnly = (self.filterControl.selectedSegmentIndex == 1);
-    if (query.length == 0 && !installedOnly) {
+    NSInteger segment = self.filterControl.selectedSegmentIndex;
+    BOOL installedOnly = (segment == 1);
+    NSString *sourceKey = nil;
+    if (segment >= 2) {
+        NSUInteger sourceIndex = (NSUInteger)(segment - 2);
+        if (sourceIndex < self.catalogSources.count) sourceKey = self.catalogSources[sourceIndex][@"key"];
+    }
+    if (query.length == 0 && !installedOnly && sourceKey.length == 0) {
         self.visibleItems = self.allItems;
     } else {
         NSMutableArray<TMCommunityWallpaper *> *filtered = [NSMutableArray array];
         for (TMCommunityWallpaper *item in self.allItems) {
             if (installedOnly && ![self.installedNames containsObject:item.name]) continue;
+            if (sourceKey.length > 0 && ![item.sourceKey isEqualToString:sourceKey]) continue;
             if (query.length > 0 &&
                 [item.name rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
                 [item.creator rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
-                [item.summary rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                [item.summary rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound &&
+                [item.sourceName rangeOfString:query options:NSCaseInsensitiveSearch].location == NSNotFound) {
                 continue;
             }
             [filtered addObject:item];
@@ -546,6 +563,8 @@ static UIImage *TMCommunityPlaceholderImage(void) {
         title = @"Nothing Matches";
         if (self.filterControl.selectedSegmentIndex == 1 && self.searchController.searchBar.text.length == 0) {
             message = @"No installed packs found. Install one from the All tab to see it here.";
+        } else if (self.filterControl.selectedSegmentIndex >= 2 && self.searchController.searchBar.text.length == 0) {
+            message = @"No wallpapers from this source yet. Try All or pull down to refresh.";
         } else {
             message = @"No wallpapers match that search. Try a different name or creator.";
         }

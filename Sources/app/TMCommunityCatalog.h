@@ -2,13 +2,15 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// One entry from the CAPlayground community wallpaper catalog.
+/// One entry from a registered community wallpaper catalog source.
 @interface TMCommunityWallpaper : NSObject
 @property (nonatomic, copy) NSString *wallpaperID;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, copy) NSString *creator;
 @property (nonatomic, copy) NSString *summary;
 @property (nonatomic, copy) NSString *source;
+@property (nonatomic, copy) NSString *sourceKey;
+@property (nonatomic, copy) NSString *sourceName;
 @property (nonatomic, assign) NSTimeInterval date;
 @property (nonatomic, strong) NSURL *fileURL;
 @property (nonatomic, strong) NSURL *previewURL;
@@ -18,14 +20,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedCatalog;
 
-/// Last successfully fetched catalog, parsed from disk. Empty when nothing has
-/// been cached yet. Lets the grid paint instantly on launch before the network
-/// fetch finishes.
+/// Registered catalog sources as dictionaries with @"key" and @"name".
+@property (nonatomic, copy, readonly) NSArray<NSDictionary<NSString *, NSString *> *> *sources;
+
+/// Last successfully fetched catalog, parsed from the per-source disk caches.
+/// Empty when nothing has been cached yet. Lets the grid paint instantly on
+/// launch before the network fetch finishes.
 - (NSArray<TMCommunityWallpaper *> *)cachedWallpapers;
 
-/// Fetches wallpapers.json from the CAPlayground/wallpapers GitHub repository
-/// (the same catalog that backs caplayground.vercel.app/wallpapers). On success
-/// the raw JSON is also written to the caches directory for the next launch.
+/// Fetches every registered catalog source. A successful source is cached and
+/// contributes its items even when another source fails; the call fails only
+/// when every source fails. Completion runs on the main queue.
 - (void)fetchWithCompletion:(void (^)(NSArray<TMCommunityWallpaper *> *_Nullable items,
                                       NSError *_Nullable error))completion;
 

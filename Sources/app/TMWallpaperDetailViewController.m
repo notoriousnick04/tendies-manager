@@ -702,8 +702,26 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             [strongSelf showAlertWithTitle:@"Download Failed" message:error.localizedDescription];
             return;
         }
-        [strongSelf.installButton setButtonTitle:@"Installing…" symbol:@"arrow.down.circle"];
-        [strongSelf.client sendRequestAsync:@{ @"op": @"install", @"path": tmpPath, @"name": item.name }
+        [strongSelf.installButton setButtonTitle:@"Checking…" symbol:@"arrow.down.circle"];
+        [strongSelf.client sendRequestAsync:@{ @"op": @"probe", @"path": tmpPath }
+                                 completion:^(NSDictionary *probeResp, NSError *probeError) {
+            TMWallpaperDetailViewController *probeSelf = weakSelf;
+            if (!probeSelf) return;
+            if (probeError) {
+                probeSelf.installing = NO;
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                [probeSelf showAlertWithTitle:@"Check Failed" message:probeError.localizedDescription];
+                return;
+            }
+            if (![probeResp[@"ok"] boolValue]) {
+                probeSelf.installing = NO;
+                [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+                NSString *why = [probeResp[@"error"] isKindOfClass:NSString.class] ? probeResp[@"error"] : @"Unsupported wallpaper archive.";
+                [probeSelf showAlertWithTitle:@"Unsupported Wallpaper" message:why];
+                return;
+            }
+            [probeSelf.installButton setButtonTitle:@"Installing…" symbol:@"arrow.down.circle"];
+            [probeSelf.client sendRequestAsync:@{ @"op": @"install", @"path": tmpPath, @"name": item.name }
                                  completion:^(NSDictionary *resp, NSError *clientError) {
             TMWallpaperDetailViewController *s = weakSelf;
             if (!s) return;
@@ -728,9 +746,14 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
             if (warnings.count > 0) {
                 [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
             }
+            NSArray *probeWarnings = [probeResp[@"warnings"] isKindOfClass:NSArray.class] ? probeResp[@"warnings"] : nil;
+            if (probeWarnings.count > 0) {
+                [message appendFormat:@"\n\nPreflight Notes:\n%@", [probeWarnings componentsJoinedByString:@"\n"]];
+            }
             [s markInstalled];
             [[NSNotificationCenter defaultCenter] postNotificationName:TMInstalledWallpapersDidChangeNotification object:nil];
             [s showAlertWithTitle:@"Installed" message:message offerRespring:YES];
+        }];
         }];
     }];
 }

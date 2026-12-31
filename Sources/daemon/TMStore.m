@@ -1,6 +1,7 @@
 #import "TMStore.h"
 #import "TMUtil.h"
 #import "TMZip.h"
+#import "TMCaml.h"
 #import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <sys/utsname.h>
@@ -11,14 +12,14 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.22";
+NSString *const TMDaemonVersion = @"1.4.23";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";
 static NSString *const kExtensionsRel = @"Library/Application Support/PRBPosterExtensionDataStore/61/Extensions";
 static NSString *const kContainersDir = @"/var/mobile/Containers/Data/Application";
 static NSString *const kPBIdentifier = @"com.apple.PosterBoard";
-static const NSInteger kCurrentManifestSchema = 16;
+static const NSInteger kCurrentManifestSchema = 17;
 static NSString *const kScreenClassCacheName = @"device-screenclass";
 
 static NSString *const kExtCollections = @"com.apple.WallpaperKit.CollectionsPoster";
@@ -579,6 +580,218 @@ static NSString *const TMStandardTransitionsXML =
     @"        <elements/>\n"
     @"      </LKStateTransition>\n"
     @"    </stateTransitions>\n";
+
+/// Samples an image's alpha channel at a bounded resolution. Returns YES only
+/// when at least 99.5% of the sampled pixels are effectively opaque.
+static BOOL TMCamlImageIsFullyOpaque(NSString *path) {
+    if (!path.length) return NO;
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) return NO;
+    if (st.st_size <= 0 || (unsigned long long)st.st_size > 64ULL * 1024ULL * 1024ULL) return NO;
+    CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+    if (!src) return NO;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return NO;
+    size_t ow = CGImageGetWidth(img), oh = CGImageGetHeight(img);
+    if (ow == 0 || oh == 0) { CGImageRelease(img); return NO; }
+    const size_t maxSide = 160;
+    double scale = MIN(1.0, (double)maxSide / (double)MAX(ow, oh));
+    size_t w = MAX((size_t)1, (size_t)llround((double)ow * scale));
+    size_t h = MAX((size_t)1, (size_t)llround((double)oh * scale));
+    uint8_t *pixels = calloc(w * h, 4);
+    if (!pixels) { CGImageRelease(img); return NO; }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!ctx) { free(pixels); CGImageRelease(img); return NO; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationLow);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    NSUInteger total = w * h, transparent = 0;
+    for (NSUInteger i = 0; i < total; i++) {
+        if (pixels[i * 4 + 3] < 250) transparent++;
+    }
+    free(pixels);
+    return total > 0 && transparent * 200 <= total;
+}
+
+static bool TMCamlOpaqueCallback(void *ctx, const char *layer_id, const char *src, const char *bg) {
+    (void)layer_id;
+    if (src) {
+        NSString *caDir = (__bridge NSString *)ctx;
+        if (!caDir.length) return false;
+        NSString *rel = [NSString stringWithUTF8String:src];
+        if (!rel.length || [rel hasPrefix:@"/"] || [rel containsString:@".."] || [rel containsString:@"\\"]) return false;
+        NSString *full = [caDir stringByAppendingPathComponent:rel];
+        if (!TMPathInside(full, caDir)) return false;
+        return TMCamlImageIsFullyOpaque(full) ? true : false;
+    }
+    if (bg) {
+        NSArray<NSString *> *parts = [[NSString stringWithUTF8String:bg] componentsSeparatedByCharactersInSet:
+                                      NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSMutableArray<NSString *> *nums = [NSMutableArray array];
+        for (NSString *p in parts) if (p.length) [nums addObject:p];
+        if (nums.count >= 3 && (nums.count < 4 || nums[3].doubleValue >= 0.9)) return true;
+    }
+    return false;
+}
+
+/// Runs the shared TMCaml ParameterizedCA -> LayeredAnimation conversion on
+/// every background/floating pair in one .wallpaper bundle. Idempotent: a
+/// bundle with no style block and valid planes is left byte-for-byte alone.
+static BOOL TMBackportParameterizedPlanesInWallpaperBundle(NSString *bundlePath,
+                                                           NSString *label,
+                                                           BOOL *changed,
+                                                           NSError **error) {
+    id plist = TMReadPlist([bundlePath stringByAppendingPathComponent:kMarkerWallpaper]);
+    if (![plist isKindOfClass:NSDictionary.class]) return YES;
+    NSDictionary *wp = plist;
+    id assetsObj = wp[@"assets"];
+    if (![assetsObj isKindOfClass:NSDictionary.class]) return YES;
+    NSMutableSet<NSString *> *seenBG = [NSMutableSet set];
+    for (id groupKey in (NSDictionary *)assetsObj) {
+        id groupObj = ((NSDictionary *)assetsObj)[groupKey];
+        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+        for (id variantKey in (NSDictionary *)groupObj) {
+            id variantObj = ((NSDictionary *)groupObj)[variantKey];
+            if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *variant = variantObj;
+            id bgObj = variant[@"backgroundAnimationFileName"];
+            if (![bgObj isKindOfClass:NSString.class] || !TMIsSafeComponent((NSString *)bgObj)) continue;
+            NSString *bgName = bgObj;
+            if ([seenBG containsObject:bgName]) continue;
+            [seenBG addObject:bgName];
+            id flObj = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+            NSString *flName = ([flObj isKindOfClass:NSString.class] && TMIsSafeComponent((NSString *)flObj)) ? flObj : nil;
+            NSString *bgCAML = [[bundlePath stringByAppendingPathComponent:bgName] stringByAppendingPathComponent:@"main.caml"];
+            NSString *flCAML = flName.length ? [[bundlePath stringByAppendingPathComponent:flName] stringByAppendingPathComponent:@"main.caml"] : nil;
+            if (![[NSFileManager defaultManager] fileExistsAtPath:bgCAML]) continue;
+            TMCamlResult res;
+            bool ok = TMCamlBackportParameterized(bgCAML.fileSystemRepresentation,
+                                                  flCAML ? flCAML.fileSystemRepresentation : NULL,
+                                                  NULL, &res);
+            if (!ok) {
+                if (error) *error = TMError(7015, @"Could not backport ParameterizedCA CAML in %@/%@: %s",
+                                            bundlePath.lastPathComponent, bgName, res.error);
+                return NO;
+            }
+            if (res.step_count > 0) {
+                if (changed) *changed = YES;
+                NSMutableString *steps = [NSMutableString string];
+                for (int i = 0; i < res.step_count; i++) {
+                    if (i) [steps appendString:@","];
+                    [steps appendFormat:@"%s", res.steps[i].name];
+                }
+                NSLog(@"[tendiesd] backported CAML label=%@ bundle=%@ bg=%@ floating=%@ steps=%@",
+                      label ?: @"?", bundlePath.lastPathComponent, bgName, flName ?: @"none", steps);
+            }
+        }
+    }
+    return YES;
+}
+
+/// Normalizes every main.caml in the bundle through the shared C core:
+/// rename <p>, strip displacement parallax animations, clamp sepia, remove
+/// Liquid Glass nodes/modules, and guarantee Locked/Unlock/Sleep states and
+/// all six transitions. Fails closed on malformed or invariant-breaking CAML.
+static BOOL TMNormalizeClassicPlanesInWallpaperBundle(NSString *bundlePath,
+                                                      NSString *label,
+                                                      BOOL *changed,
+                                                      NSError **error) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *children = [[fm contentsOfDirectoryAtPath:bundlePath error:nil]
+                                     sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+    NSUInteger seen = 0;
+    for (NSString *child in children) {
+        if (++seen > 32 || ![child hasSuffix:@".ca"]) continue;
+        NSString *caDir = [bundlePath stringByAppendingPathComponent:child];
+        if (!TMPathInside(caDir, bundlePath) || !TMIsDirectory(caDir)) continue;
+        NSString *main = [caDir stringByAppendingPathComponent:@"main.caml"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:main]) continue;
+        TMCamlResult res;
+        bool ok = TMCamlNormalizeClassic(main.fileSystemRepresentation, &res);
+        if (!ok) {
+            if (error) *error = TMError(7016, @"Could not normalize %@/main.caml: %s", child, res.error);
+            return NO;
+        }
+        if (res.step_count > 0) {
+            if (changed) *changed = YES;
+            NSMutableString *steps = [NSMutableString string];
+            for (int i = 0; i < res.step_count; i++) {
+                if (i) [steps appendString:@","];
+                [steps appendFormat:@"%s", res.steps[i].name];
+            }
+            NSLog(@"[tendiesd] normalized CAML label=%@ bundle=%@ plane=%@ steps=%@",
+                  label ?: @"?", bundlePath.lastPathComponent, child, steps);
+        }
+    }
+    return YES;
+}
+
+/// Moves opaque full-canvas Floating layers into the Background plane using
+/// the shared C core, carrying their state setters and transitions with them.
+static BOOL TMRelocateOpaqueFloatingInWallpaperBundle(NSString *bundlePath,
+                                                      NSString *label,
+                                                      BOOL *changed,
+                                                      NSError **error) {
+    id plist = TMReadPlist([bundlePath stringByAppendingPathComponent:kMarkerWallpaper]);
+    if (![plist isKindOfClass:NSDictionary.class]) return YES;
+    NSDictionary *wp = plist;
+    id assetsObj = wp[@"assets"];
+    if (![assetsObj isKindOfClass:NSDictionary.class]) return YES;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSUInteger seen = 0;
+    for (id groupKey in (NSDictionary *)assetsObj) {
+        id groupObj = ((NSDictionary *)assetsObj)[groupKey];
+        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+        for (id variantKey in (NSDictionary *)groupObj) {
+            if (++seen > 64) break;
+            id variantObj = ((NSDictionary *)groupObj)[variantKey];
+            if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *variant = variantObj;
+            if (![variant[@"type"] isEqual:@"LayeredAnimation"]) continue;
+            id bgObj = variant[@"backgroundAnimationFileName"];
+            id flObj = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+            if (![bgObj isKindOfClass:NSString.class] || !TMIsSafeComponent(bgObj)) continue;
+            if (![flObj isKindOfClass:NSString.class] || !TMIsSafeComponent(flObj)) continue;
+            NSString *bgCAML = [[bundlePath stringByAppendingPathComponent:bgObj] stringByAppendingPathComponent:@"main.caml"];
+            NSString *flDir = [bundlePath stringByAppendingPathComponent:flObj];
+            NSString *flCAML = [flDir stringByAppendingPathComponent:@"main.caml"];
+            if (![fm fileExistsAtPath:bgCAML] || ![fm fileExistsAtPath:flCAML]) continue;
+            TMCamlResult res;
+            bool ok = TMCamlRelocateOpaqueFloating(flCAML.fileSystemRepresentation,
+                                                   bgCAML.fileSystemRepresentation,
+                                                   TMCamlOpaqueCallback,
+                                                   (__bridge void *)flDir, &res);
+            if (!ok) {
+                if (error) *error = TMError(7014, @"Could not relocate Floating backdrop layer in %@: %s",
+                                            flObj, res.error);
+                return NO;
+            }
+            if (res.step_count > 0) {
+                if (changed) *changed = YES;
+                NSLog(@"[tendiesd] relocated Floating backdrop label=%@ bundle=%@ plane=%@",
+                      label ?: @"?", bundlePath.lastPathComponent, flObj);
+            }
+        }
+    }
+    return YES;
+}
+
+/// Applies all three shared-core transforms to every plane in a bundle.
+static BOOL TMApplyCAMLTransformsToBundle(NSString *bundlePath,
+                                          NSString *label,
+                                          BOOL *changed,
+                                          NSError **error) {
+    if (!TMBackportParameterizedPlanesInWallpaperBundle(bundlePath, label, changed, error)) return NO;
+    if (!TMNormalizeClassicPlanesInWallpaperBundle(bundlePath, label, changed, error)) return NO;
+    if (!TMRelocateOpaqueFloatingInWallpaperBundle(bundlePath, label, changed, error)) return NO;
+    return YES;
+}
 
 static BOOL TMWriteDataWithOwner(NSData *data, NSString *path, uid_t uid, gid_t gid, mode_t mode) {
     if (!data || !path.length) return NO;
@@ -1901,7 +2114,13 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
             }
 
             if (!stockFlat) {
-                BOOL canonicalRepair = convertedModern || repairedFloating;
+                BOOL backportChanged = NO;
+                if (!TMBackportParameterizedPlanesInWallpaperBundle(currentBundlePath, folder.lastPathComponent,
+                                                                   &backportChanged, error)) {
+                    return NO;
+                }
+                if (backportChanged) didChange = YES;
+                BOOL canonicalRepair = convertedModern || repairedFloating || backportChanged;
                 NSString *logicalClass = [wp[@"logicalScreenClass"] isKindOfClass:NSString.class] &&
                                          TMIsValidScreenClass(wp[@"logicalScreenClass"])
                     ? wp[@"logicalScreenClass"] : (TMIsValidScreenClass(fallbackScreenClass) ? fallbackScreenClass : nil);
@@ -1919,6 +2138,17 @@ static BOOL TMWriteBinaryPlistPreservingOwnership(id plist, NSString *path) {
                     }
                     if (caChanged) didChange = YES;
                 }
+                BOOL planeChanged = NO;
+                if (!TMNormalizeClassicPlanesInWallpaperBundle(currentBundlePath, folder.lastPathComponent,
+                                                               &planeChanged, error)) {
+                    return NO;
+                }
+                if (planeChanged) didChange = YES;
+                if (!TMRelocateOpaqueFloatingInWallpaperBundle(currentBundlePath, folder.lastPathComponent,
+                                                               &planeChanged, error)) {
+                    return NO;
+                }
+                if (planeChanged) didChange = YES;
             }
         }
 
@@ -2256,6 +2486,150 @@ static NSUInteger TMChownTreeBounded(NSString *root, uid_t uid, gid_t gid, NSUIn
     return YES;
 }
 
+/// Reapplies the shared CAML transforms to the per-poster configuration
+/// copies PosterBoard actually renders. Managed ids come from the manifest
+/// records; only configuration bundles whose marker or Wallpaper.plist id is
+/// managed are touched.
+- (BOOL)normalizeManagedConfigurationsForRecords:(NSArray *)records
+                                 extensionsRoot:(NSString *)extRoot
+                                        changed:(BOOL *)changed
+                                          error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!TMIsDirectory(extRoot)) return YES;
+    NSMutableSet<NSString *> *managedIDs = [NSMutableSet set];
+    NSMutableSet<NSString *> *managedExtensions = [NSMutableSet set];
+    NSUInteger recordSeen = 0;
+    for (id recObj in records) {
+        if (++recordSeen > 512) break;
+        if (![recObj isKindOfClass:NSDictionary.class]) continue;
+        NSArray *entries = [recObj[@"entries"] isKindOfClass:NSArray.class] ? recObj[@"entries"] : @[];
+        for (id entryObj in entries) {
+            if (![entryObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *entry = entryObj;
+            NSString *ext = entry[@"extension"];
+            NSString *folder = entry[@"folder"];
+            if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+            if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+            NSString *descDir = [[extRoot stringByAppendingPathComponent:ext] stringByAppendingPathComponent:@"descriptors"];
+            NSString *descPath = [descDir stringByAppendingPathComponent:folder];
+            if (!TMPathInside(descPath, descDir) || !TMIsDirectory(descPath)) continue;
+            [managedExtensions addObject:ext];
+            NSString *token = [self numericDescriptorIDInFolder:descPath];
+            if (token) [managedIDs addObject:token];
+        }
+    }
+    if (managedIDs.count == 0) {
+        if (changed) *changed = NO;
+        return YES;
+    }
+
+    BOOL didChange = NO;
+    NSUInteger extSeen = 0;
+    for (NSString *ext in managedExtensions) {
+        if (++extSeen > 32 || !TMIsSafeExtension(ext)) continue;
+        NSString *configsRoot = [[extRoot stringByAppendingPathComponent:ext]
+                                 stringByAppendingPathComponent:@"configurations"];
+        if (!TMIsDirectory(configsRoot)) continue;
+        NSArray<NSString *> *configFolders = [[fm contentsOfDirectoryAtPath:configsRoot error:nil]
+                                              sortedArrayUsingSelector:@selector(compare:)] ?: @[];
+        NSUInteger configSeen = 0;
+        for (NSString *cfg in configFolders) {
+            if (++configSeen > 256) break;
+            if ([cfg hasPrefix:@"."] || !TMIsSafeComponent(cfg)) continue;
+            NSString *cfgPath = [configsRoot stringByAppendingPathComponent:cfg];
+            if (!TMPathInside(cfgPath, configsRoot) || !TMIsDirectory(cfgPath)) continue;
+            NSString *markerPath = [cfgPath stringByAppendingPathComponent:kMarkerDescriptorID];
+            NSString *raw = [NSString stringWithContentsOfFile:markerPath encoding:NSUTF8StringEncoding error:nil];
+            NSString *markerID = TMNumericToken(raw);
+            BOOL markerManaged = markerID && [managedIDs containsObject:markerID];
+            NSString *versionsDir = [cfgPath stringByAppendingPathComponent:@"versions"];
+            NSArray<NSString *> *versions = TMNumericSubdirectories(versionsDir);
+            NSUInteger versionSeen = 0;
+            for (NSString *ver in versions) {
+                if (++versionSeen > 8) break;
+                NSString *contentsDir = [[versionsDir stringByAppendingPathComponent:ver]
+                                         stringByAppendingPathComponent:@"contents"];
+                if (!TMIsDirectory(contentsDir)) continue;
+                NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contentsDir);
+                if (bundles.count == 0) continue;
+                BOOL managed = markerManaged;
+                if (!managed) {
+                    id ui = TMReadPlist([contentsDir stringByAppendingPathComponent:kMarkerUserInfo]);
+                    if ([ui isKindOfClass:NSDictionary.class]) {
+                        NSString *tok = TMNumericToken(((NSDictionary *)ui)[@"wallpaperRepresentingIdentifier"]);
+                        if (tok && [managedIDs containsObject:tok]) managed = YES;
+                    }
+                }
+                if (!managed) {
+                    for (NSString *bundle in bundles) {
+                        id wp = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+                        if (![wp isKindOfClass:NSDictionary.class]) continue;
+                        NSString *tok = TMNumericToken(((NSDictionary *)wp)[@"identifier"]);
+                        if (tok && [managedIDs containsObject:tok]) { managed = YES; break; }
+                    }
+                }
+                if (!managed) continue;
+                NSString *label = [NSString stringWithFormat:@"configuration=%@", cfg];
+                for (NSString *bundle in bundles) {
+                    BOOL bundleChanged = NO;
+                    if (!TMApplyCAMLTransformsToBundle(bundle, label, &bundleChanged, error)) return NO;
+                    if (bundleChanged) didChange = YES;
+                }
+            }
+        }
+    }
+    if (changed) *changed = didChange;
+    return YES;
+}
+
+/// Reapplies the shared CAML transforms to every bundle in every managed
+/// descriptor. Idempotent; used by migration so non-Collections extensions
+/// (Mercury etc.) get the same schema-17 transforms as Collections.
+- (BOOL)normalizeManagedDescriptorCAMLForRecords:(NSArray *)records
+                                 extensionsRoot:(NSString *)extRoot
+                                        changed:(BOOL *)changed
+                                          error:(NSError **)error {
+    if (!TMIsDirectory(extRoot)) return YES;
+    BOOL didChange = NO;
+    NSUInteger recordSeen = 0;
+    for (id recObj in records) {
+        if (++recordSeen > 512) break;
+        if (![recObj isKindOfClass:NSDictionary.class]) continue;
+        NSArray *entries = [recObj[@"entries"] isKindOfClass:NSArray.class] ? recObj[@"entries"] : @[];
+        for (id entryObj in entries) {
+            if (![entryObj isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *entry = entryObj;
+            NSString *ext = entry[@"extension"];
+            NSString *folder = entry[@"folder"];
+            if (![ext isKindOfClass:NSString.class] || ![folder isKindOfClass:NSString.class]) continue;
+            if (!TMIsSafeExtension(ext) || !TMIsSafeComponent(folder)) continue;
+            NSString *descRoot = [[extRoot stringByAppendingPathComponent:ext]
+                                  stringByAppendingPathComponent:@"descriptors"];
+            NSString *descPath = [descRoot stringByAppendingPathComponent:folder];
+            if (!TMPathInside(descPath, descRoot) || !TMIsDirectory(descPath)) continue;
+            NSArray<NSString *> *versions = TMNumericSubdirectories([descPath stringByAppendingPathComponent:@"versions"]);
+            NSUInteger versionSeen = 0;
+            for (NSString *ver in versions) {
+                if (++versionSeen > 8) break;
+                NSString *contents = [[[descPath stringByAppendingPathComponent:@"versions"]
+                                       stringByAppendingPathComponent:ver]
+                                      stringByAppendingPathComponent:@"contents"];
+                if (!TMIsDirectory(contents)) continue;
+                NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contents);
+                NSUInteger bundleSeen = 0;
+                for (NSString *bundle in bundles) {
+                    if (++bundleSeen > 16) break;
+                    BOOL bundleChanged = NO;
+                    if (!TMApplyCAMLTransformsToBundle(bundle, folder, &bundleChanged, error)) return NO;
+                    if (bundleChanged) didChange = YES;
+                }
+            }
+        }
+    }
+    if (changed) *changed = didChange;
+    return YES;
+}
+
 #pragma mark - Legacy manifest migration
 
 /// Schema v1-v3 installs are re-keyed once (Pocket Poster rewrite) and marked
@@ -2544,6 +2918,46 @@ static NSUInteger TMChownTreeBounded(NSString *root, uid_t uid, gid_t gid, NSUIn
         if (staleChanged) {
             posterBoardDirty = YES;
             NSLog(@"[tendiesd] refreshed stale active configuration copies");
+        }
+    }
+    if (schema < kCurrentManifestSchema) {
+        BOOL descriptorCAMLChanged = NO;
+        NSError *descriptorCAMLErr = nil;
+        if (![self normalizeManagedDescriptorCAMLForRecords:updatedManifest
+                                              extensionsRoot:extRoot
+                                                     changed:&descriptorCAMLChanged
+                                                       error:&descriptorCAMLErr]) {
+            NSLog(@"[tendiesd] descriptor CAML normalization failed: %@", TMExtractErrorMessage(descriptorCAMLErr));
+            NSInteger retrySchema = MAX(schema, (NSInteger)16);
+            if (![self saveManifest:updatedManifest version:retrySchema]) {
+                NSLog(@"[tendiesd] could not save intermediate schema %ld manifest", (long)retrySchema);
+            }
+            if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+            return;
+        }
+        if (descriptorCAMLChanged) {
+            posterBoardDirty = YES;
+            NSLog(@"[tendiesd] normalized managed descriptor CAML planes");
+        }
+    }
+    if (schema < kCurrentManifestSchema) {
+        BOOL configChanged = NO;
+        NSError *configErr = nil;
+        if (![self normalizeManagedConfigurationsForRecords:updatedManifest
+                                              extensionsRoot:extRoot
+                                                     changed:&configChanged
+                                                       error:&configErr]) {
+            NSLog(@"[tendiesd] configuration CAML normalization failed: %@", TMExtractErrorMessage(configErr));
+            NSInteger retrySchema = MAX(schema, (NSInteger)16);
+            if (![self saveManifest:updatedManifest version:retrySchema]) {
+                NSLog(@"[tendiesd] could not save intermediate schema %ld manifest", (long)retrySchema);
+            }
+            if (posterBoardDirty) [self reloadPosterBoardForContainer:container];
+            return;
+        }
+        if (configChanged) {
+            posterBoardDirty = YES;
+            NSLog(@"[tendiesd] normalized managed configuration CAML copies");
         }
     }
     if (![self saveManifest:updatedManifest version:kCurrentManifestSchema]) {
@@ -3844,6 +4258,197 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
     }
 }
 
+/// Preflight: unpacks the archive into a temp staging directory and reports
+/// descriptor/bundle/CAML inventory and blockers without touching PosterBoard.
+/// Fails closed (ok:NO) when the archive is unreadable, contains no wallpaper
+/// descriptors, or any plane CAML cannot be parsed.
+- (NSDictionary *)opProbe:(NSDictionary *)request {
+    NSString *inputPath = request[@"path"];
+    if (![inputPath isKindOfClass:NSString.class] || inputPath.length == 0) {
+        return @{ @"ok": @NO, @"error": @"Missing file path." };
+    }
+    NSString *path = inputPath.stringByStandardizingPath;
+    NSArray<NSString *> *allowedPrefixes = @[
+        @"/var/mobile/", @"/private/var/mobile/",
+        @"/var/tmp/", @"/private/var/tmp/",
+        @"/tmp/", @"/private/tmp/",
+        @"/var/jb/", @"/private/var/jb/",
+        @"/var/folders/", @"/private/var/folders/"
+    ];
+    BOOL allowedLocation = NO;
+    for (NSString *prefix in allowedPrefixes) {
+        if ([path hasPrefix:prefix]) { allowedLocation = YES; break; }
+    }
+    if (!allowedLocation) {
+        return @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"The selected file is outside the allowed import locations: %@", path] };
+    }
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return @{ @"ok": @NO, @"error": @"The selected file does not exist or is not a regular file." };
+    }
+    if (st.st_size <= 0) return @{ @"ok": @NO, @"error": @"The selected file is empty." };
+    if ((unsigned long long)st.st_size > kMaxTendiesFileBytes) {
+        return @{ @"ok": @NO, @"error": @"The selected file exceeds the 1 GB limit." };
+    }
+
+    NSString *staging = [self.tmpDirectory stringByAppendingPathComponent:[@"probe-" stringByAppendingString:TMNewUUID()]];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    void (^cleanup)(void) = ^{ [fm removeItemAtPath:staging error:nil]; };
+    NSError *err = nil;
+    if (![fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:&err]) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
+    }
+    if (!TMZipExtract(path, staging, &err)) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": [@"Could not unpack .tendies: " stringByAppendingString:TMExtractErrorMessage(err)] };
+    }
+
+    NSArray<NSDictionary *> *descriptors = [self findDescriptorsInRoot:staging error:&err];
+    if (!descriptors) {
+        cleanup();
+        return @{ @"ok": @NO, @"error": TMExtractErrorMessage(err) };
+    }
+
+    NSMutableArray<NSString *> *warnings = [NSMutableArray array];
+    NSMutableArray<NSString *> *blockers = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSNumber *> *familyCounts = [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *bundleReports = [NSMutableArray array];
+    NSUInteger descriptorCount = 0;
+    NSUInteger bundleCount = 0;
+    NSUInteger planeCount = 0;
+    NSUInteger missingAssets = 0;
+    NSUInteger glassPlanes = 0;
+    NSUInteger sepiaPlanes = 0;
+    NSUInteger parallaxPlanes = 0;
+
+    for (NSDictionary *desc in descriptors) {
+        if (++descriptorCount > 128) break;
+        NSString *sourceFolder = desc[@"url"];
+        NSString *ext = desc[@"ext"];
+        if (![sourceFolder isKindOfClass:NSString.class] || !TMIsDirectory(sourceFolder)) continue;
+        if (![ext isKindOfClass:NSString.class] || !TMIsSafeExtension(ext)) {
+            [blockers addObject:[NSString stringWithFormat:@"Unsupported target extension %@", ext ?: @"?"]];
+            continue;
+        }
+        NSArray<NSString *> *versions = TMNumericSubdirectories([sourceFolder stringByAppendingPathComponent:@"versions"]);
+        NSUInteger versionSeen = 0;
+        for (NSString *ver in versions) {
+            if (++versionSeen > 4) break;
+            NSString *contents = [[sourceFolder stringByAppendingPathComponent:@"versions"]
+                                  stringByAppendingPathComponent:ver];
+            contents = [contents stringByAppendingPathComponent:@"contents"];
+            if (!TMIsDirectory(contents)) continue;
+            NSArray<NSString *> *bundles = TMWallpaperBundlesInContents(contents);
+            for (NSString *bundle in bundles) {
+                if (++bundleCount > 64) break;
+                id plist = TMReadPlist([bundle stringByAppendingPathComponent:kMarkerWallpaper]);
+                if (![plist isKindOfClass:NSDictionary.class]) {
+                    [warnings addObject:[NSString stringWithFormat:@"%@: missing Wallpaper.plist", bundle.lastPathComponent]];
+                    continue;
+                }
+                NSDictionary *wp = plist;
+                NSMutableArray<NSString *> *planeNames = [NSMutableArray array];
+                id assetsObj = wp[@"assets"];
+                if ([assetsObj isKindOfClass:NSDictionary.class]) {
+                    for (id groupKey in (NSDictionary *)assetsObj) {
+                        id groupObj = ((NSDictionary *)assetsObj)[groupKey];
+                        if (![groupObj isKindOfClass:NSDictionary.class]) continue;
+                        for (id variantKey in (NSDictionary *)groupObj) {
+                            id variantObj = ((NSDictionary *)groupObj)[variantKey];
+                            if (![variantObj isKindOfClass:NSDictionary.class]) continue;
+                            NSDictionary *variant = variantObj;
+                            id bgObj = variant[@"backgroundAnimationFileName"];
+                            if ([bgObj isKindOfClass:NSString.class] && TMIsSafeComponent(bgObj) && ![planeNames containsObject:bgObj]) {
+                                [planeNames addObject:bgObj];
+                            }
+                            id flObj = variant[@"floatingAnimationFileNameKey"] ?: variant[@"floatingAnimationFileName"];
+                            if ([flObj isKindOfClass:NSString.class] && TMIsSafeComponent(flObj) && ![planeNames containsObject:flObj]) {
+                                [planeNames addObject:flObj];
+                            }
+                        }
+                    }
+                }
+                if (planeNames.count == 0 && TMIsDirectory([bundle stringByAppendingPathComponent:@"wallpaper.ca"])) {
+                    [planeNames addObject:@"wallpaper"];
+                }
+                for (NSString *plane in planeNames) {
+                    if (++planeCount > 128) break;
+                    NSString *caDir = nil;
+                    if ([plane isEqualToString:@"wallpaper"]) {
+                        caDir = [bundle stringByAppendingPathComponent:@"wallpaper.ca"];
+                    } else {
+                        caDir = [bundle stringByAppendingPathComponent:plane];
+                        if (![plane hasSuffix:@".ca"]) caDir = [caDir stringByAppendingPathExtension:@"ca"];
+                    }
+                    NSString *mainPath = [caDir stringByAppendingPathComponent:@"main.caml"];
+                    NSData *data = [NSData dataWithContentsOfFile:mainPath options:NSDataReadingMappedIfSafe error:nil];
+                    if (data.length == 0 || data.length > 32ULL * 1024ULL * 1024ULL) {
+                        [blockers addObject:[NSString stringWithFormat:@"%@/%@: missing or empty main.caml", bundle.lastPathComponent, plane]];
+                        continue;
+                    }
+                    TMCamlDoc *doc = TMCamlParse((const char *)data.bytes, data.length);
+                    if (!doc) {
+                        [blockers addObject:[NSString stringWithFormat:@"%@/%@: malformed CAML", bundle.lastPathComponent, plane]];
+                        continue;
+                    }
+                    TMCamlStats stats;
+                    TMCamlAnalyze(doc, caDir.fileSystemRepresentation, &stats);
+                    TMCamlFree(doc);
+                    NSString *familyName = [NSString stringWithUTF8String:TMCamlFamilyName(stats.family)] ?: @"unknown";
+                    familyCounts[familyName] = @([familyCounts[familyName] integerValue] + 1);
+                    missingAssets += (NSUInteger)MAX(0, stats.missing_assets);
+                    if (stats.has_style || stats.modules > 0 || stats.backdrop_nodes > 0 || stats.sdf_nodes > 0) glassPlanes++;
+                    if (stats.sepia_out_of_range > 0) sepiaPlanes++;
+                    if (stats.displacement_animations > 0) parallaxPlanes++;
+                    if (stats.missing_assets > 0) {
+                        [warnings addObject:[NSString stringWithFormat:@"%@/%@: %d referenced asset(s) missing", bundle.lastPathComponent, plane, stats.missing_assets]];
+                    }
+                    if (bundleReports.count < 64) {
+                        [bundleReports addObject:@{
+                            @"bundle": bundle.lastPathComponent,
+                            @"plane": plane,
+                            @"family": familyName,
+                            @"layers": @(stats.layers),
+                            @"states": @(stats.has_states),
+                            @"transitions": @(stats.transitions),
+                            @"missingAssets": @(stats.missing_assets),
+                            @"needsBackport": @(stats.has_style || stats.family == TMCamlFamilyParameterized),
+                            @"needsGlassStrip": @(stats.modules > 0 || stats.backdrop_nodes > 0 || stats.sdf_nodes > 0),
+                            @"needsParallaxStrip": @(stats.displacement_animations > 0),
+                            @"sepiaOutOfRange": @(stats.sepia_out_of_range)
+                        }];
+                    }
+                }
+            }
+        }
+    }
+    cleanup();
+
+    NSString *screenClass = [self resolvedScreenClassForRequest:request updateCache:NO];
+    if (planeCount == 0) [blockers addObject:@"No wallpaper CAML planes found in archive."];
+    if (descriptorCount == 0) [blockers addObject:@"No wallpaper descriptors found in archive."];
+
+    return @{
+        @"ok": @(blockers.count == 0),
+        @"error": blockers.count ? [blockers componentsJoinedByString:@"; "] : [NSNull null],
+        @"version": TMDaemonVersion,
+        @"deviceModel": [self resolvedDeviceModelForRequest:request updateCache:NO] ?: @"?",
+        @"screenClass": screenClass ?: @"?",
+        @"descriptorCount": @(descriptorCount),
+        @"bundleCount": @(bundleCount),
+        @"planeCount": @(planeCount),
+        @"families": familyCounts,
+        @"missingAssets": @(missingAssets),
+        @"glassPlanes": @(glassPlanes),
+        @"sepiaPlanes": @(sepiaPlanes),
+        @"parallaxPlanes": @(parallaxPlanes),
+        @"blockers": blockers,
+        @"warnings": warnings,
+        @"bundles": bundleReports
+    };
+}
+
 - (NSDictionary *)opInstall:(NSDictionary *)request {
     NSTimeInterval tInstallStart = [NSDate timeIntervalSinceReferenceDate];
     NSString *inputPath = request[@"path"];
@@ -4467,6 +5072,7 @@ static NSString *TMShortList(NSArray<NSString *> *items, NSUInteger limit, NSUIn
             if ([op isEqualToString:@"collectlogs"]) return [self opCollectLogs:request];
             if ([op isEqualToString:@"logtail"]) return [self opLogTail:request];
             if ([op isEqualToString:@"list"]) return [self opList:request];
+            if ([op isEqualToString:@"probe"]) return [self opProbe:request];
             if ([op isEqualToString:@"install"]) return [self opInstall:request];
             if ([op isEqualToString:@"remove"]) return [self opRemove:request];
             if ([op isEqualToString:@"reset"]) return [self opReset:request];

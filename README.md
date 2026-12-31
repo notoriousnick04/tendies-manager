@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.22 (build 32)**, manifest schema 16.
+Current release: **1.4.23 (build 33)**, manifest schema 17.
 
 ## Install (Sileo)
 
@@ -22,12 +22,12 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 
 ## Use
 
-1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the [CAPlayground community catalog](https://caplayground.vercel.app/wallpapers) directly.
+1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the CAPlayground catalog and the Nugget Custom catalog (passcode themes and Apple templates are excluded). Filter by source with the segmented control and search by name, creator, description, or source.
 2. The daemon unpacks it, selects the target provider from suggestion metadata or the top-level descriptor container (`video-descriptor` goes to Photos, `descriptor/VideoCAML` and other Collections descriptors stay in Collections), adapts each descriptor to the device's logical screen class (for example `414w-896h@2x~iphone` on iPhone 11): it rewrites `logicalScreenClass`, `Wallpaper.plist` asset filename references, matching directory/asset names, `productTypes`, and `userInfo` references. It also copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist) and re-keys it with a fresh five-digit identifier — `descriptor.identifier`, `userInfo.wallpaperRepresentingIdentifier`, and `Wallpaper.plist`'s top-level `identifier`.
 3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard and the CollectionsPoster extension so the active lock screen refreshes immediately. Install and remove no longer call `IPSettingsUtilities -setLanguage:` automatically; that heavy locale refresh now runs only when you explicitly tap **Refresh Collections**. Respring `SIGKILL`s SpringBoard first (launchd restarts it immediately) and falls back to `launchctl kickstart -k`; both the method and elapsed time are logged. If a wallpaper does not appear under **Add New Wallpaper → Collections**, tap **Refresh Collections** in the `…` menu or reboot.
 4. Swipe left on any item in Tendies to remove it. The `…` menu has Refresh, Show Other Descriptors, Diagnostics, Auto Report (`<status>`)…, Send Logs to Dev…, Remove All Installed, Refresh Collections, and Respring. Community installs show byte progress while downloading.
 
-## Manifest migration (schema 16)
+## Manifest migration (schema 17)
 
 Older 1.4.x installs are repaired automatically on the next request:
 
@@ -36,16 +36,16 @@ Older 1.4.x installs are repaired automatically on the next request:
 - **Schema 6** — moves Collections-shaped descriptors (such as `descriptor/VideoCAML` looping wallpapers) out of Photos into Collections.
 - **Schema 7** — normalizes every managed Collections descriptor for iOS 18: string `userInfo` identifier, `versions/1`, `LayeredAnimation` with `contentVersion 2.01`, complete `index.xml`, and removal of template suggestion metadata, snapshots, and foreign-device supplements.
 - **Schema 8** — repairs converted descriptors: iOS 26 Marble/Lavender `ParameterizedCA` templates are converted to the legacy `Chip`/`LayeredAnimation` shape with both Background and synthesized transparent Floating planes, `appearanceAware` enabled, default prominent colors, standard Locked/Unlock/Sleep CA state blocks, and canonical looping index metadata.
-- **Schema 9** — adds the Collections contents marker `com.apple.posterkit.provider.contents.galleryOptions` to every managed descriptor version folder. The 1.4.11 implementation scanned every provider alphabetically and could copy EmojiPoster's 760-byte archive with a null display-name key.
-- **Schema 10** — re-runs normalization and rewrites any galleryOptions archive that lacks a real display-name object. The template scan now only reads stock descriptors inside `com.apple.WallpaperKit.CollectionsPoster` (then the modern Collections extension), skips every managed descriptor path from the manifest, and clones the stock archive with the managed pack's display name. If no stock template exists it writes an embedded XML NSKeyedArchiver archive that also carries the display name. Every write is logged as `galleryOptions written folder=… display=… source=collections:<folder>|embedded bytes=… replaced=0|1|2`. PosterBoard is restarted when anything changed.
-- **Schema 11** — strips iOS 26 Liquid Glass CAML nodes from installed `.ca` bundles so they render correctly on iOS 18.
-- **Schema 12** — relocates full-screen opaque Floating-plane backdrop layers into the Background plane in managed Collections descriptors, restoring the lock-screen clock when the Floating backdrop covers it (Checkr1n).
-- **Schema 13** — applies the same Floating-plane relocation to each poster's per-poster configuration copy (`configurations/<UUID>/versions/<n>/contents/…`), which is what PosterBoard actually renders, and restarts CollectionsPoster so the live lock screen updates without a manual respring.
-- **Schema 14** — extends the Floating-plane relocation to full-canvas opaque image layers (not just solid `backgroundColor` layers), copies their referenced assets into the Background plane, and carries their state setters and transitions across so lock/unlock opacity behavior is preserved (OppoFindX7Ultra). Transparent Floating artwork stays in Floating.
-- **Schema 15** — backports CAPlayground/iOS 26 `ParameterizedCA` `<style>` blocks to classic iOS 18 `LayeredAnimation` states: `wallpaperPropertyGroups` become `Locked`/`Unlock`/`Sleep` `LKStateSetValue` entries per layer `id`, `wallpaperParallaxGroups` bake the neutral `mapMinTo`/`mapMaxTo` midpoint into the parallax layers, the `floating` subtree is split into the `Chip_Floating` plane with its assets, CAPlayground `<p>` animation tags become `<animation>`, sepia filter intensity is clamped, and `<style>` plus iOS 26 parallax `<animations>` blocks are removed. Also reapplies the backport to active configuration copies (spiderman / Marble / Lavender packs).
-- **Schema 16** — refreshes a selected configuration copy whose descriptor identifier no longer exists after remove/reinstall or descriptor re-keying. Matches the configuration's wallpaper display name and bundle set to the single managed descriptor that fits, swaps in the descriptor's newest contents atomically, and updates the configuration's descriptor identifier. Also runs after install and on Refresh Collections.
+- **Schema 9** — adds the Collections contents marker `com.apple.posterkit.provider.contents.galleryOptions` to every managed descriptor version folder.
+- **Schema 10** — re-runs normalization and rewrites any galleryOptions archive that lacks a real display-name object.
+- **Schema 11–16** — retired legacy backporter stages. Schema 16's stale-configuration refresh is retained: a selected configuration copy whose descriptor identifier no longer exists after remove/reinstall or descriptor re-keying is matched by display name and bundle set, updated atomically, and repointed to the current descriptor identifier. It also runs after install and on Refresh Collections.
+- **Schema 17** — runs the shared C11 CAML engine (`TMCaml.c`) over every managed descriptor and every managed per-poster configuration copy. It converts `ParameterizedCA` `<style>` packs to classic `LayeredAnimation` (renaming `<p>` to `<animation>`, splitting the Floating plane, baking Locked/Unlock/Sleep state values, adding the six standard transitions), strips displacement parallax animations while preserving content animations and transition springs, clamps sepia to 0–1, removes Liquid Glass nodes/modules and dangling references, and relocates opaque full-canvas Floating layers into the Background plane with their assets and state setters. Every written CAML plane is validated before the schema is committed.
 
 Any migration failure leaves the manifest schema at the last completed stage so the next request retries.
+
+## Preflight
+
+The Community install flow downloads the pack, then calls the daemon's `probe` op before touching PosterBoard. Probe unpacks the archive into a temporary staging directory, reports descriptors, bundles, CAML families, transform flags, missing assets, glass/sepia/parallax planes, and warnings, and fails closed on malformed CAML or empty archives. The app aborts the install on blockers and carries preflight warnings into the install result.
 
 ## Diagnostics and automatic reports
 
