@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+# Reload SpringBoard so ElleKit injects ClearIcons.dylib and icons re-render.
+if command -v killall >/dev/null 2>&1; then
+	killall -9 SpringBoard 2>/dev/null || true
+elif [ -x /var/jb/usr/bin/killall ]; then
+	/var/jb/usr/bin/killall -9 SpringBoard 2>/dev/null || true
+fi
+
+exit 0

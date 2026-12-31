@@ -20,6 +20,22 @@ Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package 
 - `/var/jb/usr/libexec/tendiesd` — root LaunchDaemon (`com.killywilly.tendiesd`)
 - `/var/jb/Library/LaunchDaemons/com.killywilly.tendiesd.plist`
 
+### Clear Icons
+
+The same Sileo source also ships **Clear Icons** (`com.killywilly.clearicons`), a SpringBoard tweak that re-renders every home screen, dock, folder, and App Library icon with an iOS 26-style liquid glass treatment on iOS 18: a live backdrop blur behind each icon tile (gaussian blur + saturation via `CABackdropLayer`, with a `UIVisualEffectView` fallback), translucent desaturated artwork above it, plus bloom, top sheen, and a specular glass rim overlay.
+
+The tweak installs to `/var/jb/Library/MobileSubstrate/DynamicLibraries/ClearIcons.dylib` + `ClearIcons.plist` (filter `com.apple.SpringBoard`, requires ElleKit, which Dopamine provides). On iOS 18 it hooks `SBIconImageView -updateImageContentsWithImage:imageAppearance:isRealContentsImage:animated:`, `-setDisplayedImage:`, layout/superview changes, and `SBFolderIconImageView -layoutSubviews`, `-configureGridMiniLayer:`, `-fulfillGridLayerForPageElement:`, and `-folderIconImageCache:didUpdateImagesForFolderIcon:imageAppearance:`; folder preview tiles get the same glass underlay with their internal `MTMaterialView` background suppressed, and every mini app icon inside the folder preview is re-rendered as a translucent glass tile with its own sheen and rim, so folder tiles, their inner preview icons, and icons inside opened folders all match the rest of the home screen. Notification badges stay layered above the glass overlay, and folder open/close transitions suppress the icon glass treatment while folder content is hosted inside the icon view, avoiding a white rim flash. The arm64e slice is built with chained fixups and pointer-auth relocations so SpringBoard loads it. Install resprings SpringBoard automatically; remove it in Sileo to respring back to stock icons.
+
+Preferences live in `/var/mobile/Library/Preferences/com.killywilly.clearicons.plist`:
+
+| key | type | default | meaning |
+|---|---|---|---|
+| `enabled` | bool | `true` | master switch |
+| `style` | int | `0` | `0` light clear, `1` dark clear, `2` auto (follows UI style) |
+| `alpha` | float | `0.62` | icon tile opacity, clamped `0.25`–`1.0` (lower = clearer) |
+
+Edit the plist (Filza or `defaults`), then respring. A `com.killywilly.clearicons.changed` Darwin notification reloads prefs live and clears the render cache without a respring.
+
 ## Use
 
 1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the CAPlayground catalog and the Nugget Custom catalog (passcode themes and Apple templates are excluded). Filter by source with the segmented control and search by name, creator, description, or source.
@@ -87,19 +103,22 @@ The bundle is uploaded to paste.rs (dpaste fallback). The app persists the repor
 Requires clang with `ld64.lld`, `dpkg-deb`, an iPhoneOS SDK, and `ldid`.
 
 ```bash
-./scripts/build.sh     # -> build/pkg/com.killywilly.tendiesmanager_<version>_iphoneos-arm64.deb
-./scripts/mkrepo.sh    # -> docs/Packages, Packages.gz, Packages.xz, Release, docs/debs/
+./scripts/build.sh            # -> build/pkg/com.killywilly.tendiesmanager_<version>_iphoneos-arm64.deb
+./scripts/build-clearicons.sh # -> build/pkg/com.killywilly.clearicons_<version>_iphoneos-arm64.deb
+./scripts/mkrepo.sh           # -> docs/Packages, Packages.gz, Packages.xz, Release, docs/debs/
 ```
 
-Toolchain expectations: `.toolchain/iPhoneOS16.5.sdk` and `.toolchain/ldid` (override with `IOS_SDK` / `LDID`). `tendiesd` links `libsqlite3` from the SDK for the diagnostic snapshot.
+Toolchain expectations: `.toolchain/iPhoneOS16.5.sdk`, `.toolchain/ldid`, and `.toolchain/ld64.lld` (override with `IOS_SDK`, `LDID`, `LD64_LLD`). The bundled `ld64.lld` is LLVM 23.1.7 with arm64e authenticated-pointer chained-fixup support backported; stock LLVM 23 `ld64.lld` rejects `ARM64_RELOC_AUTHENTICATED_POINTER` and crashes on ICF auth relocs. `ClearIcons` ships a universal arm64 + real arm64e dylib (SpringBoard on A12+ is arm64e). `tendiesd` links `libsqlite3` from the SDK for the diagnostic snapshot.
 
 ## Repo layout
 
 ```
-Sources/daemon/   tendiesd: TMStore (logic), TMServer (socket), TMZip (miniz), TMUtil
-Sources/app/      UIKit app: AppDelegate, TMWallpapersViewController, TMClient, TMDiagnosticsReporter
-Resources/        Info.plist + generated app icons
-packaging/        control, postinst, prerm, launchd plist, entitlements
-scripts/          build.sh, mkrepo.sh, gen_icon.py
+Sources/daemon/     tendiesd: TMStore (logic), TMServer (socket), TMZip (miniz), TMUtil
+Sources/app/        UIKit app: AppDelegate, TMWallpapersViewController, TMClient, TMDiagnosticsReporter
+Sources/clearicons/ ClearIcons.mm (SpringBoard SBIconImageView hook), ClearIcons.plist
+Resources/          Info.plist + generated app icons
+packaging/          control, postinst, prerm, launchd plist, entitlements
+packaging/clearicons/ control, postinst, postrm for the tweak
+scripts/            build.sh, build-clearicons.sh, mkrepo.sh, gen_icon.py
 docs/             GitHub Pages Sileo repo (Packages*, Release, debs/, index.html)
 ```

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+	remove|purge)
+		if command -v killall >/dev/null 2>&1; then
+			killall -9 SpringBoard 2>/dev/null || true
+		elif [ -x /var/jb/usr/bin/killall ]; then
+			/var/jb/usr/bin/killall -9 SpringBoard 2>/dev/null || true
+		fi
+		;;
+esac
+
+exit 0
