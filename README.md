@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.33 (build 43)**, manifest schema 18.
+Current release: **1.4.34 (build 44)**, manifest schema 19.
 
 ## Install (Sileo)
 
@@ -41,9 +41,9 @@ Edit the plist (Filza or `defaults`), then respring. A `com.killywilly.clearicon
 1. Open **Tendies**, tap **+**, pick a `.tendies` file (ZIP with one or more PosterBoard descriptor folders). Or switch to the **Community** tab to browse and install wallpapers from the CAPlayground catalog and the Nugget Custom catalog (passcode themes and Apple templates are excluded). Filter by source with the segmented control and search by name, creator, description, or source.
 2. The daemon unpacks it, selects the target provider from suggestion metadata or the top-level descriptor container (`video-descriptor` goes to Photos, `descriptor/VideoCAML` and other Collections descriptors stay in Collections), adapts each descriptor to the device's logical screen class (for example `414w-896h@2x~iphone` on iPhone 11): it rewrites `logicalScreenClass`, `Wallpaper.plist` asset filename references, matching directory/asset names, `productTypes`, and `userInfo` references. It also copies each descriptor into the PosterBoard extension store (Collections gets dual-injected into `com.apple.WallpaperKit.CollectionsPoster` and `com.apple.Posters.CollectionsPosterApp` when both exist) and re-keys it with a fresh five-digit identifier — `descriptor.identifier`, `userInfo.wallpaperRepresentingIdentifier`, and `Wallpaper.plist`'s top-level `identifier`. Installed packs stay as shipped; the daemon does not rewrite CAML.
 3. The daemon merges PosterBoard's reload flags into its container and global defaults, then restarts PosterBoard and the CollectionsPoster extension so the active lock screen refreshes immediately. Install and remove no longer call `IPSettingsUtilities -setLanguage:` automatically; that heavy locale refresh now runs only when you explicitly tap **Refresh Collections**. Respring `SIGKILL`s SpringBoard first (launchd restarts it immediately) and falls back to `launchctl kickstart -k`; both the method and elapsed time are logged. If a wallpaper does not appear under **Add New Wallpaper → Collections**, tap **Refresh Collections** in the `…` menu or reboot.
-4. Swipe left on any item to remove it; managed rows also offer **Rebuild**, which re-extracts the stored original `.tendies` archive, re-keys and re-normalizes every descriptor for the current device, extracts every CAML layer from each wallpaper plane, recomposes the full layer tree at the same bounds/positions/transforms, validates the recomposed CAML, and repacks the rebuilt descriptors into a fresh canonical `.tendies` archive (`/var/mobile/Library/TendiesManager/archives/<recordID>-rebuilt.tendies`, validated by extracting it again) while keeping the original archive for future rebuilds. It replaces the installed folders atomically, refreshes stale configurations, and restarts PosterBoard. Installs without a stored archive fall back to repairing the installed descriptor in place, then still repack the recomposed result. Before Rebuild swaps anything, it saves the previous installed descriptor folders and manifest record under `/var/mobile/Library/TendiesManager/backups/<recordID>/`; when that restore point exists, managed rows also offer **Restore**, which validates the backup, atomically swaps the previous folders back with rollback, restores the saved manifest record, removes the rebuilt archive, refreshes stale configurations, consumes the backup, and restarts PosterBoard. Rebuild replaces any earlier restore point for that wallpaper, so Restore always reverses the latest rebuild. Removing a wallpaper deletes its backup, and Remove All Installed clears every backup. Installed rows show a **Rebuilt** badge when a rebuild has been applied since install or the last restore. Installed rows are informational and not selectable. The `…` menu has Refresh, Show Other Descriptors, Diagnostics, Auto Report (`<status>`)…, Send Logs to Dev…, Remove All Installed, Refresh Collections, and Respring. Community installs show byte progress while downloading.
+4. Swipe left on any item to remove it. Installed rows are informational and not selectable. The `…` menu has Refresh, Show Other Descriptors, Diagnostics, Auto Report (`<status>`)…, Send Logs to Dev…, Remove All Installed, Refresh Collections, and Respring. Community installs show byte progress while downloading.
 
-## Manifest migration (schema 18)
+## Manifest migration (schema 19)
 
 Older 1.4.x installs are repaired automatically on the next request:
 
@@ -57,6 +57,7 @@ Older 1.4.x installs are repaired automatically on the next request:
 - **Schema 11–16** — retired legacy backporter stages. Schema 16's stale-configuration refresh is retained: a selected configuration copy whose descriptor identifier no longer exists after remove/reinstall or descriptor re-keying is matched by display name and bundle set, updated atomically, and repointed to the current descriptor identifier. It also runs after install and on Refresh Collections.
 - **Schema 17** — retired: marked the manifest current after the manual backporter was removed.
 - **Schema 18** — drops stale `backportedAt` timestamps from manifest records. `TMCaml.c` is now read-only: it parses, classifies and structurally validates CAML for probe and lab tooling without rewriting any file.
+- **Schema 19** — removes retired Rebuild/Restore fields (`archive`, `rebuiltAt`, `rebuiltArchive`) from manifest records and deletes legacy `/var/mobile/Library/TendiesManager/archives` and `/var/mobile/Library/TendiesManager/backups` storage.
 
 Any migration failure leaves the manifest schema at the last completed stage so the next request retries.
 
@@ -91,9 +92,6 @@ The bundle is uploaded to paste.rs (dpaste fallback). The app persists the repor
 ## Files on device
 
 - Manifest: `/var/mobile/Library/TendiesManager/installed.json`
-- Stored original archives (for Rebuild): `/var/mobile/Library/TendiesManager/archives/<recordID>.tendies`
-- Rebuilt archives (repacked from recomposed descriptors): `/var/mobile/Library/TendiesManager/archives/<recordID>-rebuilt.tendies`
-- Rebuild restore points (for Restore): `/var/mobile/Library/TendiesManager/backups/<recordID>/` — `entries/<n>/`, `record.json` (pre-rebuild manifest record), and `entries.json` (extension/folder to backup entry map)
 - Daemon log: `/var/jb/var/log/tendiesd.log`
 - Socket: `/var/jb/var/run/tendiesd.sock`
 - App report state: `NSUserDefaults` keys `TMReportLastURL`, `TMReportLastIssueURL`, `TMReportLastDate`, `TMReportLastReason`, `TMReportLastStatus`, `TMReportLastError`

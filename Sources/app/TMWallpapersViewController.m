@@ -103,24 +103,10 @@ static UIImage *TMOtherTileImage(void) {
         [self.badgeLabel removeFromSuperview];
         self.badgeLabel = nil;
     }
-    NSString *badgeText = nil;
-    NSString *badgeSymbol = nil;
-    UIColor *badgeColor = nil;
-    if (managed) {
-        NSNumber *rebuiltAt = [item[@"rebuiltAt"] isKindOfClass:NSNumber.class] ? item[@"rebuiltAt"] : nil;
-        if (rebuiltAt.doubleValue > 0) {
-            badgeText = @"Rebuilt";
-            badgeSymbol = @"arrow.triangle.2.circlepath";
-            badgeColor = [TMTheme accentColor];
-        }
-    } else {
-        badgeText = @"Other";
-        badgeColor = UIColor.secondaryLabelColor;
-    }
-    if (badgeText.length == 0) return;
-    UILabel *badge = [TMTheme pillLabelWithText:badgeText
-                                         symbol:badgeSymbol
-                                      textColor:badgeColor
+    if (managed) return;
+    UILabel *badge = [TMTheme pillLabelWithText:@"Other"
+                                         symbol:nil
+                                      textColor:UIColor.secondaryLabelColor
                                 backgroundColor:[TMTheme mutedFillColor]];
     badge.translatesAutoresizingMaskIntoConstraints = NO;
     [badge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -280,7 +266,7 @@ static UIImage *TMOtherTileImage(void) {
                         children:@[ refresh, toggle, removeAll, refreshCollections, respring ]];
 }
 
-- (void)rebuildMenu {
+- (void)updateMenu {
     self.menuButton.menu = [self buildMenu];
 }
 
@@ -602,7 +588,7 @@ static UIImage *TMOtherTileImage(void) {
     self.importButton.alpha = self.busy ? 0.8 : 1.0;
     self.refreshButton.alpha = self.busy ? 0.8 : 1.0;
 
-    [self rebuildMenu];
+    [self updateMenu];
     if (self.busy) [self.refreshControl endRefreshing];
 }
 
@@ -775,7 +761,7 @@ static UIImage *TMOtherTileImage(void) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         if (self.managedItems.count == 0) return nil;
-        return @"Swipe left to rebuild, restore a rebuild, or remove an item. Respring after changes to refresh the wallpaper picker.";
+        return @"Swipe left to remove an item. Respring after changes to refresh the wallpaper picker.";
     }
     if (!self.showUnmanaged || self.unmanagedItems.count == 0) return nil;
     return @"These descriptors were not installed by Tendies. Swipe left to delete one directly from PosterBoard.";
@@ -840,32 +826,7 @@ static UIImage *TMOtherTileImage(void) {
     }];
     remove.image = [UIImage systemImageNamed:@"trash"];
     remove.backgroundColor = UIColor.systemRedColor;
-    if (![item[@"managed"] boolValue]) {
-        UISwipeActionsConfiguration *config = [UISwipeActionsConfiguration configurationWithActions:@[ remove ]];
-        config.performsFirstActionWithFullSwipe = NO;
-        return config;
-    }
-    UIContextualAction *rebuild = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-                                                                         title:@"Rebuild"
-                                                                       handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
-        completionHandler(YES);
-        [weakSelf confirmRebuildItem:item];
-    }];
-    rebuild.image = [UIImage systemImageNamed:@"arrow.triangle.2.circlepath"];
-    rebuild.backgroundColor = UIColor.systemBlueColor;
-    NSMutableArray<UIContextualAction *> *actions = [NSMutableArray arrayWithObjects:remove, rebuild, nil];
-    if ([item[@"canRestore"] boolValue]) {
-        UIContextualAction *restore = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-                                                                             title:@"Restore"
-                                                                           handler:^(UIContextualAction *action, UIView *sourceView, void (^completionHandler)(BOOL)) {
-            completionHandler(YES);
-            [weakSelf confirmRestoreItem:item];
-        }];
-        restore.image = [UIImage systemImageNamed:@"arrow.uturn.backward"];
-        restore.backgroundColor = UIColor.systemOrangeColor;
-        [actions addObject:restore];
-    }
-    UISwipeActionsConfiguration *config = [UISwipeActionsConfiguration configurationWithActions:actions];
+    UISwipeActionsConfiguration *config = [UISwipeActionsConfiguration configurationWithActions:@[ remove ]];
     config.performsFirstActionWithFullSwipe = NO;
     return config;
 }
@@ -949,119 +910,6 @@ static UIImage *TMOtherTileImage(void) {
             [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
         }
         [self_ showAlertWithTitle:@"Installed" message:message offerRespring:YES];
-        [self_ reloadList];
-    }];
-}
-
-#pragma mark - Rebuild
-
-- (void)confirmRebuildItem:(NSDictionary *)item {
-    if (self.busy || ![item[@"managed"] boolValue]) return;
-    NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"this wallpaper";
-    NSString *key = [item[@"key"] isKindOfClass:NSString.class] ? item[@"key"] : nil;
-    if (!key.length) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Rebuild “%@”?", name]
-                                                                   message:@"This extracts every CAML layer, recomposes the descriptor at the same coordinates, repacks a fresh .tendies archive for this device, and restarts PosterBoard. The original archive is kept."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Rebuild" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [weakSelf rebuildKey:key];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)rebuildKey:(NSString *)key {
-    if (self.busy) return;
-    [self setBusy:YES text:@"Rebuilding wallpaper…"];
-    __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"rebuild", @"key": key }
-                       completion:^(NSDictionary *resp, NSError *err) {
-        TMWallpapersViewController *self_ = weakSelf;
-        if (!self_) return;
-        [self_ setBusy:NO text:nil];
-        if (err) {
-            [self_ showAlertWithTitle:@"Rebuild Failed" message:err.localizedDescription];
-            [self_ reloadList];
-            return;
-        }
-        if (![resp[@"ok"] boolValue]) {
-            NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
-            [self_ showAlertWithTitle:@"Rebuild Failed" message:message];
-            [self_ reloadList];
-            return;
-        }
-        NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
-        NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : @"Wallpaper";
-        NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-        NSString *source = [resp[@"source"] isEqualToString:@"archive"]
-            ? @"from the stored archive"
-            : @"in place";
-        NSNumber *layers = [resp[@"recomposedLayers"] isKindOfClass:NSNumber.class] ? resp[@"recomposedLayers"] : @0;
-        NSString *rebuiltArchive = [resp[@"rebuiltArchive"] isKindOfClass:NSString.class] ? resp[@"rebuiltArchive"] : nil;
-        NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” was rebuilt %@ — %@ descriptor%@ re-keyed and normalized for this device, %@ CAML layer%@ recomposed at their original coordinates%@.\n\nPosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
-            name, source, count, count.integerValue == 1 ? @"" : @"s",
-            layers, layers.integerValue == 1 ? @"" : @"s",
-            rebuiltArchive.length ? [NSString stringWithFormat:@" and repacked into %@", rebuiltArchive] : @" and repacked into a fresh .tendies archive"];
-        NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
-        if (warnings.count > 0) {
-            [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
-        }
-        [self_ showAlertWithTitle:@"Rebuilt" message:message offerRespring:YES];
-        [self_ reloadList];
-    }];
-}
-
-#pragma mark - Restore
-
-- (void)confirmRestoreItem:(NSDictionary *)item {
-    if (self.busy || ![item[@"managed"] boolValue] || ![item[@"canRestore"] boolValue]) return;
-    NSString *name = [item[@"name"] isKindOfClass:NSString.class] ? item[@"name"] : @"this wallpaper";
-    NSString *key = [item[@"key"] isKindOfClass:NSString.class] ? item[@"key"] : nil;
-    if (!key.length) return;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Restore “%@”?", name]
-                                                                   message:@"This reverses the last rebuild and puts the previous installed descriptor files back. The saved restore point is consumed, then PosterBoard is restarted."
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Restore" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        [weakSelf restoreKey:key];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)restoreKey:(NSString *)key {
-    if (self.busy) return;
-    [self setBusy:YES text:@"Restoring wallpaper…"];
-    __weak typeof(self) weakSelf = self;
-    [self.client sendRequestAsync:@{ @"op": @"restore", @"key": key }
-                       completion:^(NSDictionary *resp, NSError *err) {
-        TMWallpapersViewController *self_ = weakSelf;
-        if (!self_) return;
-        [self_ setBusy:NO text:nil];
-        if (err) {
-            [self_ showAlertWithTitle:@"Restore Failed" message:err.localizedDescription];
-            [self_ reloadList];
-            return;
-        }
-        if (![resp[@"ok"] boolValue]) {
-            NSString *message = [resp[@"error"] isKindOfClass:NSString.class] ? resp[@"error"] : @"Unknown error.";
-            [self_ showAlertWithTitle:@"Restore Failed" message:message];
-            [self_ reloadList];
-            return;
-        }
-        NSDictionary *record = [resp[@"record"] isKindOfClass:NSDictionary.class] ? resp[@"record"] : @{};
-        NSString *name = [record[@"name"] isKindOfClass:NSString.class] ? record[@"name"] : @"Wallpaper";
-        NSNumber *count = [record[@"descriptorCount"] isKindOfClass:NSNumber.class] ? record[@"descriptorCount"] : @1;
-        NSMutableString *message = [NSMutableString stringWithFormat:
-            @"“%@” was restored — %@ descriptor%@ put back as they were before the last rebuild.\n\nThe saved restore point was consumed. PosterBoard was restarted. If it does not show up under Add New Wallpaper → Collections, tap Refresh Collections in the … menu or respring.",
-            name, count, count.integerValue == 1 ? @"" : @"s"];
-        NSArray *warnings = [resp[@"warnings"] isKindOfClass:NSArray.class] ? resp[@"warnings"] : nil;
-        if (warnings.count > 0) {
-            [message appendFormat:@"\n\nNotes:\n%@", [warnings componentsJoinedByString:@"\n"]];
-        }
-        [self_ showAlertWithTitle:@"Restored" message:message offerRespring:YES];
         [self_ reloadList];
     }];
 }

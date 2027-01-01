@@ -729,7 +729,6 @@ static bool tm_err(char *error, size_t n, const char *fmt, const char *a) {
 
 static bool tm_validate_doc(const TMCamlDoc *doc, const char *ca_dir,
                             double expected_w, double expected_h,
-                            bool require_states,
                             char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!doc || !doc->root) return tm_err(error, error_size, "invalid CAML document%s", "");
@@ -806,7 +805,7 @@ static bool tm_validate_doc(const TMCamlDoc *doc, const char *ca_dir,
         }
     }
     free((void *)stack);
-    if (ok && require_states) {
+    if (ok) {
         if (!has_locked || !has_unlock || !has_sleep)
             ok = tm_err(error, error_size, "missing standard Locked/Unlock/Sleep state%s", "");
         else if (!has_trans)
@@ -828,13 +827,7 @@ static bool tm_validate_doc(const TMCamlDoc *doc, const char *ca_dir,
 bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
                        double expected_w, double expected_h,
                        char *error, size_t error_size) {
-    return tm_validate_doc(doc, ca_dir, expected_w, expected_h, true, error, error_size);
-}
-
-bool TMCamlValidateStructure(const TMCamlDoc *doc, const char *ca_dir,
-                             double expected_w, double expected_h,
-                             char *error, size_t error_size) {
-    return tm_validate_doc(doc, ca_dir, expected_w, expected_h, false, error, error_size);
+    return tm_validate_doc(doc, ca_dir, expected_w, expected_h, error, error_size);
 }
 
 bool TMCamlValidatePath(const char *caml_path, const char *ca_dir,
@@ -849,219 +842,4 @@ bool TMCamlValidatePath(const char *caml_path, const char *ca_dir,
     bool ok = TMCamlValidateDoc(doc, ca_dir, expected_w, expected_h, error, error_size);
     TMCamlFree(doc);
     return ok;
-}
-
-/* ------------------------------------------------------------------ recompose */
-
-typedef struct {
-    const char *node_name;
-    char *vals[15];
-} TmLayerSnap;
-
-typedef struct {
-    TmLayerSnap *v;
-    int n;
-    int cap;
-} TmLayerVec;
-
-static const char *const kTmLayerCoordKeys[15] = {
-    "id", "bounds", "position", "zPosition", "transform",
-    "anchorPoint", "geometryFlipped", "opacity", "hidden",
-    "masksToBounds", "cornerRadius", "transform.rotation.x",
-    "transform.rotation.y", "transform.rotation.z", "transform.scale"
-};
-
-static void tm_layer_snap_free(TmLayerSnap *s) {
-    for (int i = 0; i < 15; i++) free(s->vals[i]);
-    memset(s, 0, sizeof(*s));
-}
-
-static void tm_layer_vec_free(TmLayerVec *vec) {
-    for (int i = 0; i < vec->n; i++) tm_layer_snap_free(&vec->v[i]);
-    free(vec->v);
-    vec->v = NULL;
-    vec->n = vec->cap = 0;
-}
-
-static bool tm_layer_vec_push(TmLayerVec *vec, const TMCamlNode *n) {
-    if (vec->n == vec->cap) {
-        int cap = vec->cap ? vec->cap * 2 : 32;
-        TmLayerSnap *nv = realloc(vec->v, (size_t)cap * sizeof(*nv));
-        if (!nv) return false;
-        vec->v = nv;
-        vec->cap = cap;
-    }
-    TmLayerSnap *s = &vec->v[vec->n];
-    memset(s, 0, sizeof(*s));
-    s->node_name = n->name;
-    for (int i = 0; i < 15; i++) {
-        const char *v = tm_attr(n, kTmLayerCoordKeys[i]);
-        if (v) {
-            s->vals[i] = tm_strdup(v);
-            if (!s->vals[i]) {
-                tm_layer_snap_free(s);
-                return false;
-            }
-        }
-    }
-    vec->n++;
-    return true;
-}
-
-static bool tm_collect_layer_snaps(const TMCamlNode *n, TmLayerVec *out) {
-    if (!n) return true;
-    if (tm_is_layer_name(n->name)) {
-        if (!tm_layer_vec_push(out, n)) return false;
-    }
-    for (int i = 0; i < n->kcount; i++) {
-        if (!tm_collect_layer_snaps(n->kids[i], out)) return false;
-    }
-    return true;
-}
-
-static bool tm_layer_vecs_equal(const TmLayerVec *a, const TmLayerVec *b) {
-    if (a->n != b->n) return false;
-    for (int i = 0; i < a->n; i++) {
-        if (strcmp(a->v[i].node_name, b->v[i].node_name) != 0) return false;
-        for (int k = 0; k < 15; k++) {
-            const char *x = a->v[i].vals[k];
-            const char *y = b->v[i].vals[k];
-            if (!x && !y) continue;
-            if (!x || !y || strcmp(x, y) != 0) return false;
-        }
-    }
-    return true;
-}
-
-static void tm_buf_escape(TmBuf *b, const char *s, bool attr) {
-    if (!s) return;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        switch (*p) {
-            case '&': tm_buf_appendn(b, "&amp;", 5); break;
-            case '<': tm_buf_appendn(b, "&lt;", 4); break;
-            case '>': tm_buf_appendn(b, "&gt;", 4); break;
-            case '"':
-                if (attr) tm_buf_appendn(b, "&quot;", 6);
-                else tm_buf_appendc(b, '"');
-                break;
-            case '\r': tm_buf_appendn(b, "&#13;", 5); break;
-            case '\n':
-                if (attr) tm_buf_appendn(b, "&#10;", 5);
-                else tm_buf_appendc(b, '\n');
-                break;
-            case '\t':
-                if (attr) tm_buf_appendn(b, "&#9;", 4);
-                else tm_buf_appendc(b, '\t');
-                break;
-            default:
-                if (*p < 0x20) {
-                    char ref[8];
-                    snprintf(ref, sizeof(ref), "&#%u;", (unsigned)*p);
-                    tm_buf_appendn(b, ref, strlen(ref));
-                } else {
-                    tm_buf_appendc(b, (char)*p);
-                }
-                break;
-        }
-    }
-}
-
-static void tm_serialize_node(TmBuf *b, const TMCamlNode *n, int depth) {
-    if (b->failed || !n) return;
-    if (depth > TM_MAX_DEPTH) { b->failed = true; return; }
-    for (int i = 0; i < depth; i++) tm_buf_appendn(b, "  ", 2);
-    tm_buf_appendc(b, '<');
-    tm_buf_appendn(b, n->name, strlen(n->name));
-    for (int i = 0; i < n->acount; i++) {
-        tm_buf_appendc(b, ' ');
-        tm_buf_appendn(b, n->akeys[i], strlen(n->akeys[i]));
-        tm_buf_appendn(b, "=\"", 2);
-        tm_buf_escape(b, n->avals[i], true);
-        tm_buf_appendc(b, '"');
-    }
-    bool has_text = n->text && n->text[0];
-    if (n->kcount == 0 && !has_text) {
-        tm_buf_appendn(b, "/>\n", 3);
-        return;
-    }
-    tm_buf_appendc(b, '>');
-    if (n->kcount == 0) {
-        tm_buf_escape(b, n->text, false);
-        tm_buf_appendn(b, "</", 2);
-        tm_buf_appendn(b, n->name, strlen(n->name));
-        tm_buf_appendn(b, ">\n", 2);
-        return;
-    }
-    if (has_text) tm_buf_escape(b, n->text, false);
-    tm_buf_appendc(b, '\n');
-    for (int i = 0; i < n->kcount; i++) tm_serialize_node(b, n->kids[i], depth + 1);
-    for (int i = 0; i < depth; i++) tm_buf_appendn(b, "  ", 2);
-    tm_buf_appendn(b, "</", 2);
-    tm_buf_appendn(b, n->name, strlen(n->name));
-    tm_buf_appendn(b, ">\n", 2);
-}
-
-char *TMCamlRecomposeXML(const TMCamlDoc *doc, const char *ca_dir,
-                         double expected_w, double expected_h,
-                         size_t *out_len, int *layers_out,
-                         char *error, size_t error_size) {
-    if (error && error_size) error[0] = '\0';
-    if (out_len) *out_len = 0;
-    if (layers_out) *layers_out = 0;
-    if (!doc || !doc->root) {
-        tm_err(error, error_size, "invalid CAML document%s", "");
-        return NULL;
-    }
-
-    TmLayerVec original = {0};
-    if (!tm_collect_layer_snaps(doc->root, &original)) {
-        tm_layer_vec_free(&original);
-        tm_err(error, error_size, "could not extract CAML layers%s", "");
-        return NULL;
-    }
-    if (original.n <= 0) {
-        tm_layer_vec_free(&original);
-        tm_err(error, error_size, "CAML document has no layers%s", "");
-        return NULL;
-    }
-
-    TmBuf b = {0};
-    tm_buf_appendn(&b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", 39);
-    tm_serialize_node(&b, doc->root, 0);
-    if (b.failed || !b.p) {
-        free(b.p);
-        tm_layer_vec_free(&original);
-        tm_err(error, error_size, "out of memory while recomposing CAML%s", "");
-        return NULL;
-    }
-
-    TMCamlDoc *rebuilt = TMCamlParse(b.p, b.len);
-    if (!rebuilt) {
-        free(b.p);
-        tm_layer_vec_free(&original);
-        tm_err(error, error_size, "recomposed CAML failed to parse%s", "");
-        return NULL;
-    }
-    TmLayerVec recomposed = {0};
-    bool collected = tm_collect_layer_snaps(rebuilt->root, &recomposed);
-    bool equal = collected && tm_layer_vecs_equal(&original, &recomposed);
-    tm_layer_vec_free(&recomposed);
-    if (!equal) {
-        TMCamlFree(rebuilt);
-        free(b.p);
-        tm_layer_vec_free(&original);
-        tm_err(error, error_size, "recomposed CAML layers changed coordinates or geometry%s", "");
-        return NULL;
-    }
-    if (!TMCamlValidateStructure(rebuilt, ca_dir, expected_w, expected_h, error, error_size)) {
-        TMCamlFree(rebuilt);
-        free(b.p);
-        tm_layer_vec_free(&original);
-        return NULL;
-    }
-    TMCamlFree(rebuilt);
-    if (layers_out) *layers_out = original.n;
-    if (out_len) *out_len = b.len;
-    tm_layer_vec_free(&original);
-    return b.p;
 }

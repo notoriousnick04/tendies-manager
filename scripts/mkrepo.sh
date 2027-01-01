@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.33}"
+VERSION="${VERSION:-1.4.34}"
 CLEARICONS_VERSION="${CLEARICONS_VERSION:-1.1.6}"
 DEB="$ROOT/build/pkg/com.killywilly.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
 CLEARICONS_DEB="$ROOT/build/pkg/com.killywilly.clearicons_${CLEARICONS_VERSION}_iphoneos-arm64.deb"

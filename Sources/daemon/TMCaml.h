@@ -65,20 +65,6 @@ bool TMCamlValidateDoc(const TMCamlDoc *doc, const char *ca_dir,
                        double expected_w, double expected_h,
                        char *error, size_t error_size);
 
-/* Structural check without the standard Locked/Unlock/Sleep state requirement.
- * Used for round-tripping older classic CAML packs that never shipped states. */
-bool TMCamlValidateStructure(const TMCamlDoc *doc, const char *ca_dir,
-                             double expected_w, double expected_h,
-                             char *error, size_t error_size);
-
-/* Rebuilds the document from every extracted layer: serializes the full layer
- * tree, reparses it, verifies every layer's coordinates and geometry match the
- * source exactly, and re-validates the result. Caller frees the returned XML. */
-char *TMCamlRecomposeXML(const TMCamlDoc *doc, const char *ca_dir,
-                         double expected_w, double expected_h,
-                         size_t *out_len, int *layers_out,
-                         char *error, size_t error_size);
-
 #ifdef __cplusplus
 }
 #endif
