@@ -2,7 +2,7 @@
 
 A rootless package for jailbroken iOS (tested target: Dopamine, iOS 18.5, `iphoneos-arm64`) that installs `.tendies` PosterBoard wallpaper packs, lists what's installed, and removes them.
 
-Current release: **1.4.34 (build 44)**, manifest schema 19.
+Current release: **1.4.35 (build 45)**, manifest schema 19. Package IDs and preference paths use the `notoriousnick04` namespace; upgrading from the old `com.killywilly.*` packages replaces them automatically and migrates Clear Icons preferences.
 
 ## Install (Sileo)
 
@@ -14,19 +14,19 @@ https://notoriousnick04.github.io/tendies-manager/
 
 Or tap: [Add to Sileo](sileo://source/https://notoriousnick04.github.io/tendies-manager/)
 
-Then install **Tendies Manager** (`com.killywilly.tendiesmanager`). The package installs:
+Then install **Tendies Manager** (`com.notoriousnick04.tendiesmanager`). The package installs:
 
 - `/var/jb/Applications/TendiesManager.app` — UIKit app (Tendies)
-- `/var/jb/usr/libexec/tendiesd` — root LaunchDaemon (`com.killywilly.tendiesd`)
-- `/var/jb/Library/LaunchDaemons/com.killywilly.tendiesd.plist`
+- `/var/jb/usr/libexec/tendiesd` — root LaunchDaemon (`com.notoriousnick04.tendiesd`)
+- `/var/jb/Library/LaunchDaemons/com.notoriousnick04.tendiesd.plist`
 
 ### Clear Icons
 
-The same Sileo source also ships **Clear Icons** (`com.killywilly.clearicons`), a SpringBoard tweak that re-renders every home screen, dock, folder, and App Library icon with an iOS 26-style liquid glass treatment on iOS 18: a live backdrop blur behind each icon tile (gaussian blur + saturation via `CABackdropLayer`, with a `UIVisualEffectView` fallback), translucent desaturated artwork above it, plus bloom, top sheen, and a specular glass rim overlay.
+The same Sileo source also ships **Clear Icons** (`com.notoriousnick04.clearicons`), a SpringBoard tweak that re-renders every home screen, dock, folder, and App Library icon with an iOS 26-style liquid glass treatment on iOS 18: a live backdrop blur behind each icon tile (gaussian blur + saturation via `CABackdropLayer`, with a `UIVisualEffectView` fallback), translucent desaturated artwork above it, plus bloom, top sheen, and a specular glass rim overlay.
 
 The tweak installs to `/var/jb/Library/MobileSubstrate/DynamicLibraries/ClearIcons.dylib` + `ClearIcons.plist` (filter `com.apple.SpringBoard`, requires ElleKit, which Dopamine provides). On iOS 18 it hooks `SBIconImageView -updateImageContentsWithImage:imageAppearance:isRealContentsImage:animated:`, `-setDisplayedImage:`, layout/superview changes, and `SBFolderIconImageView -layoutSubviews`, `-configureGridMiniLayer:`, `-fulfillGridLayerForPageElement:`, and `-folderIconImageCache:didUpdateImagesForFolderIcon:imageAppearance:`; folder preview tiles get the same glass underlay with their internal `MTMaterialView` background suppressed, and every mini app icon inside the folder preview is re-rendered as a translucent glass tile with its own sheen and rim via `SBIconGridImage` cell patching, so folder tiles, their inner preview icons, and icons inside opened folders all match the rest of the home screen. The glass rim, bloom, and sheen are baked directly into each processed icon bitmap (with no extra overlay layers), each icon uses a single `CABackdropLayer` for its live backdrop, and folder tiles reuse a cached single-layer overlay image; notification badges stay above the icon image, and folder open/close transitions suppress the icon glass treatment while folder content is hosted inside the icon view, avoiding a white rim flash. The arm64e slice is built with chained fixups and pointer-auth relocations so SpringBoard loads it. Install resprings SpringBoard automatically; remove it in Sileo to respring back to stock icons.
 
-Preferences live in `/var/mobile/Library/Preferences/com.killywilly.clearicons.plist`:
+Preferences live in `/var/jb/var/mobile/Library/Preferences/com.notoriousnick04.clearicons.plist`:
 
 | key | type | default | meaning |
 |---|---|---|---|
@@ -34,7 +34,7 @@ Preferences live in `/var/mobile/Library/Preferences/com.killywilly.clearicons.p
 | `style` | int | `0` | `0` light clear, `1` dark clear, `2` auto (follows UI style) |
 | `alpha` | float | `0.62` | icon tile opacity, clamped `0.25`–`1.0` (lower = clearer) |
 
-Edit the plist (Filza or `defaults`), then respring. A `com.killywilly.clearicons.changed` Darwin notification reloads prefs live and clears the render cache without a respring.
+Edit the plist (Filza or `defaults`), then respring. A `com.notoriousnick04.clearicons.changed` Darwin notification reloads prefs live and clears the render cache without a respring.
 
 ## Use
 
@@ -101,8 +101,8 @@ The bundle is uploaded to paste.rs (dpaste fallback). The app persists the repor
 Requires clang with `ld64.lld`, `dpkg-deb`, an iPhoneOS SDK, and `ldid`.
 
 ```bash
-./scripts/build.sh            # -> build/pkg/com.killywilly.tendiesmanager_<version>_iphoneos-arm64.deb
-./scripts/build-clearicons.sh # -> build/pkg/com.killywilly.clearicons_<version>_iphoneos-arm64.deb
+./scripts/build.sh            # -> build/pkg/com.notoriousnick04.tendiesmanager_<version>_iphoneos-arm64.deb
+./scripts/build-clearicons.sh # -> build/pkg/com.notoriousnick04.clearicons_<version>_iphoneos-arm64.deb
 ./scripts/mkrepo.sh           # -> docs/Packages, Packages.gz, Packages.xz, Release, docs/debs/
 ```
 

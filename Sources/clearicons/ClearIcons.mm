@@ -3,7 +3,7 @@
 // backdrop under the icon tile, graded translucent artwork above it, and a
 // specular bloom / glass rim overlay.
 //
-// Prefs (/var/mobile/Library/Preferences/com.killywilly.clearicons.plist):
+// Prefs (/var/jb/var/mobile/Library/Preferences/com.notoriousnick04.clearicons.plist):
 //   enabled  BOOL  default YES
 //   style    int   0 = light clear, 1 = dark clear, 2 = auto (follow UI style)
 //   alpha    float default 0.62, clamped 0.25..1.0 (tile opacity)
@@ -17,8 +17,9 @@
 #import <math.h>
 #import <stdarg.h>
 
-static NSString *const kPrefsDomain = @"com.killywilly.clearicons";
-static NSString *const kPrefsChangedDarwin = @"com.killywilly.clearicons.changed";
+static NSString *const kPrefsDomain = @"com.notoriousnick04.clearicons";
+static NSString *const kPrefsChangedDarwin = @"com.notoriousnick04.clearicons.changed";
+static NSString *const kLegacyPrefsDomain = @"com.killywilly.clearicons";
 
 static const void *kOrigImageKey = &kOrigImageKey;
 static const void *kProcessedKey = &kProcessedKey;
@@ -59,9 +60,32 @@ static void CILog(NSString *fmt, ...) {
 	}
 }
 
+static void MigrateLegacyPrefsIfNeeded(void) {
+	CFStringRef domain = (__bridge CFStringRef)kPrefsDomain;
+	CFStringRef legacy = (__bridge CFStringRef)kLegacyPrefsDomain;
+	BOOL migrated = NO;
+	for (NSString *key in @[ @"enabled", @"style", @"alpha" ]) {
+		CFPropertyListRef existing = CFPreferencesCopyAppValue((__bridge CFStringRef)key, domain);
+		if (existing) {
+			CFRelease(existing);
+			continue;
+		}
+		CFPropertyListRef v = CFPreferencesCopyAppValue((__bridge CFStringRef)key, legacy);
+		if (!v) continue;
+		CFPreferencesSetAppValue((__bridge CFStringRef)key, v, domain);
+		CFRelease(v);
+		migrated = YES;
+	}
+	if (migrated) {
+		CFPreferencesAppSynchronize(domain);
+		CILog(@"migrated preferences from %@ to %@", kLegacyPrefsDomain, kPrefsDomain);
+	}
+}
+
 static void ReloadPrefs(void) {
 	CFStringRef domain = (__bridge CFStringRef)kPrefsDomain;
 	CFPreferencesAppSynchronize(domain);
+	MigrateLegacyPrefsIfNeeded();
 
 	BOOL enabled = YES;
 	CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("enabled"), domain);

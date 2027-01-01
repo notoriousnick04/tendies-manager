@@ -28,7 +28,7 @@ void TMTriggerCollectionsRefreshAsync(void (^completion)(BOOL)) {
     static dispatch_queue_t queue = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        queue = dispatch_queue_create("com.killywilly.tendies.collections-refresh", DISPATCH_QUEUE_SERIAL);
+        queue = dispatch_queue_create("com.notoriousnick04.tendies.collections-refresh", DISPATCH_QUEUE_SERIAL);
     });
     dispatch_async(queue, ^{
         BOOL triggered = TMTriggerCollectionsRefresh();

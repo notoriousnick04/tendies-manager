@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.killywilly.tendiesd</string>
+	<string>com.notoriousnick04.tendiesd</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/var/jb/usr/libexec/tendiesd</string>

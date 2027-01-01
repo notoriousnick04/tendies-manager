@@ -12,7 +12,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-NSString *const TMDaemonVersion = @"1.4.34";
+NSString *const TMDaemonVersion = @"1.4.35";
 NSString *const TMSocketPath = @"/var/jb/var/run/tendiesd.sock";
 
 static NSString *const kDataDir = @"/var/mobile/Library/TendiesManager";

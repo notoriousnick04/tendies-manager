@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.1.6}"
+VERSION="${VERSION:-1.1.7}"
 SDK="${IOS_SDK:-$ROOT/.toolchain/iPhoneOS16.5.sdk}"
 LDID="${LDID:-$ROOT/.toolchain/ldid}"
 LD64="${LD64_LLD:-$ROOT/.toolchain/ld64.lld}"
@@ -27,7 +27,7 @@ fi
 BUILD="$ROOT/build"
 STAGE="$BUILD/clearicons-stage"
 PKG="$BUILD/pkg"
-DEB_NAME="com.killywilly.clearicons_${VERSION}_iphoneos-arm64.deb"
+DEB_NAME="com.notoriousnick04.clearicons_${VERSION}_iphoneos-arm64.deb"
 
 rm -rf "$STAGE"
 mkdir -p "$STAGE" "$PKG" "$BUILD"

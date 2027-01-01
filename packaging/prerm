@@ -3,8 +3,10 @@ set -e
 
 case "$1" in
 	remove|purge|upgrade|deconfigure)
-		LABEL="com.killywilly.tendiesd"
+		LABEL="com.notoriousnick04.tendiesd"
 		PLIST="/var/jb/Library/LaunchDaemons/$LABEL.plist"
+		LEGACY_LABEL="com.killywilly.tendiesd"
+		LEGACY_PLIST="/var/jb/Library/LaunchDaemons/$LEGACY_LABEL.plist"
 		LC="/var/jb/bin/launchctl"
 		if [ ! -x "$LC" ]; then
 			LC="$(command -v launchctl 2>/dev/null || true)"
@@ -12,8 +14,10 @@ case "$1" in
 		if [ -n "$LC" ] && [ -x "$LC" ]; then
 			"$LC" bootout "system/$LABEL" >/dev/null 2>&1 || \
 				"$LC" unload "$PLIST" >/dev/null 2>&1 || true
+			"$LC" bootout "system/$LEGACY_LABEL" >/dev/null 2>&1 || \
+				"$LC" unload "$LEGACY_PLIST" >/dev/null 2>&1 || true
 		fi
-		rm -f /var/jb/var/run/tendiesd.sock 2>/dev/null || true
+		rm -f "$LEGACY_PLIST" /var/jb/var/run/tendiesd.sock 2>/dev/null || true
 		;;
 esac
 

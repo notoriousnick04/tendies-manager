@@ -1,13 +1,22 @@
 #!/bin/sh
 set -e
 
-LABEL="com.killywilly.tendiesd"
+LABEL="com.notoriousnick04.tendiesd"
 PLIST="/var/jb/Library/LaunchDaemons/$LABEL.plist"
+LEGACY_LABEL="com.killywilly.tendiesd"
+LEGACY_PLIST="/var/jb/Library/LaunchDaemons/$LEGACY_LABEL.plist"
 
 LC="/var/jb/bin/launchctl"
 if [ ! -x "$LC" ]; then
 	LC="$(command -v launchctl 2>/dev/null || true)"
 fi
+
+# Tear down the pre-rename daemon if it is still loaded or on disk.
+if [ -n "$LC" ] && [ -x "$LC" ]; then
+	"$LC" bootout "system/$LEGACY_LABEL" >/dev/null 2>&1 || \
+		"$LC" unload "$LEGACY_PLIST" >/dev/null 2>&1 || true
+fi
+rm -f "$LEGACY_PLIST" 2>/dev/null || true
 
 if [ -n "$LC" ] && [ -x "$LC" ] && [ -f "$PLIST" ]; then
 	mkdir -p /var/jb/var/run /var/jb/var/log 2>/dev/null || true

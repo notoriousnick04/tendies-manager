@@ -1,10 +1,12 @@
-Package: com.killywilly.clearicons
+Package: com.notoriousnick04.clearicons
 Name: Clear Icons
 Version: @VERSION@
 Architecture: iphoneos-arm64
 Description: Re-renders SpringBoard icons with an iOS 26-style liquid glass treatment on iOS 18 (live backdrop blur, translucent icons, specular rim).
-Maintainer: killywilly <killywilly@users.noreply.github.com>
-Author: killywilly
+Maintainer: notoriousnick04 <notoriousnick04@users.noreply.github.com>
+Author: notoriousnick04
 Section: Tweaks
 Depends: firmware (>= 16.0), ellekit
+Replaces: com.killywilly.clearicons
+Conflicts: com.killywilly.clearicons
 Installed-Size: @INSTALLED_SIZE@

@@ -1,6 +1,33 @@
 #!/bin/sh
 set -e
 
+# Carry Clear Icons settings across the package-ID rename. On rootless
+# jailbreaks cfprefsd stores tweak preferences under /var/jb/var/mobile.
+PREFS_DIR="/var/jb/var/mobile/Library/Preferences"
+LEGACY_PREFS_JB="$PREFS_DIR/com.killywilly.clearicons.plist"
+LEGACY_PREFS_ROOT="/var/mobile/Library/Preferences/com.killywilly.clearicons.plist"
+PREFS_JB="$PREFS_DIR/com.notoriousnick04.clearicons.plist"
+
+migrate_prefs() {
+	src="$1"
+	[ -f "$src" ] || return 0
+	if [ ! -f "$PREFS_JB" ]; then
+		mkdir -p "$PREFS_DIR" 2>/dev/null || true
+		cp "$src" "$PREFS_JB" 2>/dev/null || true
+		chown mobile:mobile "$PREFS_JB" 2>/dev/null || true
+		chmod 0600 "$PREFS_JB" 2>/dev/null || true
+	fi
+}
+
+if [ -f "$LEGACY_PREFS_JB" ]; then
+	migrate_prefs "$LEGACY_PREFS_JB"
+	rm -f "$LEGACY_PREFS_JB" 2>/dev/null || true
+fi
+if [ -f "$LEGACY_PREFS_ROOT" ]; then
+	migrate_prefs "$LEGACY_PREFS_ROOT"
+	rm -f "$LEGACY_PREFS_ROOT" 2>/dev/null || true
+fi
+
 # Reload SpringBoard so ElleKit injects ClearIcons.dylib and icons re-render.
 if command -v killall >/dev/null 2>&1; then
 	killall -9 SpringBoard 2>/dev/null || true

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.34}"
+VERSION="${VERSION:-1.4.35}"
 SDK="${IOS_SDK:-$ROOT/.toolchain/iPhoneOS16.5.sdk}"
 LDID="${LDID:-$ROOT/.toolchain/ldid}"
 MIN_IOS="${MIN_IOS:-16.0}"
@@ -22,7 +22,7 @@ BUILD="$ROOT/build"
 OBJ="$BUILD/obj"
 STAGE="$BUILD/stage"
 PKG="$BUILD/pkg"
-DEB_NAME="com.killywilly.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
+DEB_NAME="com.notoriousnick04.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
 
 rm -rf "$OBJ" "$STAGE"
 mkdir -p "$OBJ" "$STAGE" "$PKG"
@@ -69,8 +69,8 @@ clang "${TARGET[@]}" "${DAEMON_FLAGS[@]}" \
 	-o "$BUILD/TendiesManager"
 
 echo "==> signing"
-"$LDID" -S"$ROOT/packaging/com.killywilly.tendiesd.entitlements" "$BUILD/tendiesd"
-"$LDID" -S"$ROOT/packaging/com.killywilly.tendiesmanager.entitlements" "$BUILD/TendiesManager"
+"$LDID" -S"$ROOT/packaging/com.notoriousnick04.tendiesd.entitlements" "$BUILD/tendiesd"
+"$LDID" -S"$ROOT/packaging/com.notoriousnick04.tendiesmanager.entitlements" "$BUILD/TendiesManager"
 
 echo "==> staging bundle"
 APP="$STAGE/var/jb/Applications/TendiesManager.app"
@@ -80,7 +80,7 @@ install -m 0644 "$ROOT/Resources/Info.plist" "$APP/Info.plist"
 install -m 0644 "$ROOT/Resources/AppIcon60x60@2x.png" "$APP/AppIcon60x60@2x.png"
 install -m 0644 "$ROOT/Resources/AppIcon60x60@3x.png" "$APP/AppIcon60x60@3x.png"
 install -m 0755 "$BUILD/tendiesd" "$STAGE/var/jb/usr/libexec/tendiesd"
-install -m 0644 "$ROOT/packaging/com.killywilly.tendiesd.plist" "$STAGE/var/jb/Library/LaunchDaemons/com.killywilly.tendiesd.plist"
+install -m 0644 "$ROOT/packaging/com.notoriousnick04.tendiesd.plist" "$STAGE/var/jb/Library/LaunchDaemons/com.notoriousnick04.tendiesd.plist"
 install -m 0755 "$ROOT/packaging/postinst" "$STAGE/DEBIAN/postinst"
 install -m 0755 "$ROOT/packaging/prerm" "$STAGE/DEBIAN/prerm"
 

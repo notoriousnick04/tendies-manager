@@ -3,10 +3,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.4.34}"
-CLEARICONS_VERSION="${CLEARICONS_VERSION:-1.1.6}"
-DEB="$ROOT/build/pkg/com.killywilly.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
-CLEARICONS_DEB="$ROOT/build/pkg/com.killywilly.clearicons_${CLEARICONS_VERSION}_iphoneos-arm64.deb"
+VERSION="${VERSION:-1.4.35}"
+CLEARICONS_VERSION="${CLEARICONS_VERSION:-1.1.7}"
+DEB="$ROOT/build/pkg/com.notoriousnick04.tendiesmanager_${VERSION}_iphoneos-arm64.deb"
+CLEARICONS_DEB="$ROOT/build/pkg/com.notoriousnick04.clearicons_${CLEARICONS_VERSION}_iphoneos-arm64.deb"
 DOCS="$ROOT/docs"
 
 for f in "$DEB" "$CLEARICONS_DEB"; do
@@ -21,9 +21,9 @@ rm -f "$DOCS/debs/"*.deb
 cp "$DEB" "$DOCS/debs/"
 cp "$CLEARICONS_DEB" "$DOCS/debs/"
 
-# emit_stanza <package> <name> <version> <description> <depends> <deb>
+# emit_stanza <package> <name> <version> <description> <depends> <deb> <replaces>
 emit_stanza() {
-	local package="$1" name="$2" version="$3" description="$4" depends="$5" deb="$6"
+	local package="$1" name="$2" version="$3" description="$4" depends="$5" deb="$6" replaces="$7"
 	local basename size md5 sha1 sha256 sha512 installed
 	basename="$(basename "$deb")"
 	size="$(stat -c%s "$deb")"
@@ -38,10 +38,12 @@ emit_stanza() {
 		echo "Version: $version"
 		echo "Architecture: iphoneos-arm64"
 		echo "Description: $description"
-		echo "Maintainer: killywilly <killywilly@users.noreply.github.com>"
-		echo "Author: killywilly"
+		echo "Maintainer: notoriousnick04 <notoriousnick04@users.noreply.github.com>"
+		echo "Author: notoriousnick04"
 		echo "Section: Tweaks"
 		echo "Depends: $depends"
+		echo "Replaces: $replaces"
+		echo "Conflicts: $replaces"
 		echo "Installed-Size: $installed"
 		echo "Filename: debs/$basename"
 		echo "Size: $size"
@@ -54,20 +56,20 @@ emit_stanza() {
 }
 
 {
-	emit_stanza "com.killywilly.tendiesmanager" "Tendies Manager" "$VERSION" \
+	emit_stanza "com.notoriousnick04.tendiesmanager" "Tendies Manager" "$VERSION" \
 		"Install, list, and remove .tendies PosterBoard wallpaper packs on iOS 18. Includes a root helper daemon that writes descriptors into PosterBoard's extension store." \
-		"firmware (>= 16.0)" "$DEB"
-	emit_stanza "com.killywilly.clearicons" "Clear Icons" "$CLEARICONS_VERSION" \
+		"firmware (>= 16.0)" "$DEB" "com.killywilly.tendiesmanager"
+	emit_stanza "com.notoriousnick04.clearicons" "Clear Icons" "$CLEARICONS_VERSION" \
 		"Re-renders SpringBoard icons with an iOS 26-style liquid glass treatment on iOS 18 (live backdrop blur, translucent icons, specular rim)." \
-		"firmware (>= 16.0), ellekit" "$CLEARICONS_DEB"
+		"firmware (>= 16.0), ellekit" "$CLEARICONS_DEB" "com.killywilly.clearicons"
 } > "$DOCS/Packages"
 
 gzip -9 -n -c "$DOCS/Packages" > "$DOCS/Packages.gz"
 xz -9 -c "$DOCS/Packages" > "$DOCS/Packages.xz"
 
 cat > "$DOCS/Release" <<EOF
-Origin: killywilly
-Label: killywilly repo
+Origin: notoriousnick04
+Label: notoriousnick04 repo
 Suite: stable
 Version: 1.0
 Codename: ios

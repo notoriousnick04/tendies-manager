@@ -93,7 +93,7 @@ static double TMGIFDelayAtIndex(CGImageSourceRef source, size_t index) {
     _frames.totalCostLimit = 24 * 1024 * 1024;
     _frames.countLimit = 28;
     _queued = [NSMutableSet set];
-    _decodeQueue = dispatch_queue_create("com.killywilly.tendies.gifdecode", DISPATCH_QUEUE_SERIAL);
+    _decodeQueue = dispatch_queue_create("com.notoriousnick04.tendies.gifdecode", DISPATCH_QUEUE_SERIAL);
     _lastShownIndex = -1;
     return self;
 }

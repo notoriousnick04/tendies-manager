@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>TendiesManager</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.killywilly.tendiesmanager</string>
+	<string>com.notoriousnick04.tendiesmanager</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.4.34</string>
+	<string>1.4.35</string>
 	<key>CFBundleVersion</key>
-	<string>44</string>
+	<string>45</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>LSRequiresIPhoneOS</key>
@@ -65,7 +65,7 @@
 			<string>Alternate</string>
 			<key>LSItemContentTypes</key>
 			<array>
-				<string>com.killywilly.tendies</string>
+				<string>com.notoriousnick04.tendies</string>
 			</array>
 		</dict>
 	</array>
@@ -73,7 +73,7 @@
 	<array>
 		<dict>
 			<key>UTTypeIdentifier</key>
-			<string>com.killywilly.tendies</string>
+			<string>com.notoriousnick04.tendies</string>
 			<key>UTTypeDescription</key>
 			<string>Tendies Wallpaper</string>
 			<key>UTTypeConformsTo</key>
