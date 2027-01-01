@@ -1,0 +1,90 @@
+[[targets]]
+name = "miniz"
+kind = "objects"
+sources = [
+	"Sources/daemon/vendor/miniz.c",
+	"Sources/daemon/vendor/miniz_tdef.c",
+	"Sources/daemon/vendor/miniz_tinfl.c",
+	"Sources/daemon/vendor/miniz_zip.c",
+]
+flags = ["-w"]
+
+[[targets]]
+name = "tendiesd"
+kind = "executable"
+sources = [
+	"Sources/daemon/main.m",
+	"Sources/daemon/TMServer.m",
+	"Sources/daemon/TMStore.m",
+	"Sources/daemon/TMCaml.c",
+	"Sources/daemon/TMZip.m",
+	"Sources/daemon/TMUtil.m",
+]
+objects = ["miniz"]
+min_ios = "16.0"
+sdk_version = "16.4"
+flags = ["-fobjc-arc"]
+frameworks = ["Foundation", "CoreGraphics", "ImageIO"]
+libraries = ["objc", "sqlite3", "System"]
+entitlements = "packaging/com.notoriousnick04.tendiesd.entitlements"
+install = "/var/jb/usr/libexec/tendiesd"
+
+[[targets]]
+name = "TendiesManager"
+kind = "executable"
+sources = [
+	"Sources/app/main.m",
+	"Sources/app/AppDelegate.m",
+	"Sources/app/TMClient.m",
+	"Sources/app/TMCollectionsRefresh.m",
+	"Sources/app/TMTheme.m",
+	"Sources/app/TMDiagnosticsReporter.m",
+	"Sources/app/TMDebugViewController.m",
+	"Sources/app/TMWallpapersViewController.m",
+	"Sources/app/TMCommunityCatalog.m",
+	"Sources/app/TMImageCache.m",
+	"Sources/app/TMCommunityViewController.m",
+	"Sources/app/TMWallpaperDetailViewController.m",
+]
+min_ios = "16.0"
+sdk_version = "16.4"
+flags = ["-fobjc-arc"]
+frameworks = [
+	"UIKit",
+	"Foundation",
+	"UniformTypeIdentifiers",
+	"CoreGraphics",
+	"QuartzCore",
+	"ImageIO",
+]
+libraries = ["objc", "System"]
+entitlements = "packaging/com.notoriousnick04.tendiesmanager.entitlements"
+install = "/var/jb/Applications/TendiesManager.app/TendiesManager"
+
+[[files]]
+source = "Resources/Info.plist"
+destination = "/var/jb/Applications/TendiesManager.app/Info.plist"
+mode = "0644"
+
+[[files]]
+source = "Resources/AppIcon60x60@2x.png"
+destination = "/var/jb/Applications/TendiesManager.app/AppIcon60x60@2x.png"
+mode = "0644"
+
+[[files]]
+source = "Resources/AppIcon60x60@3x.png"
+destination = "/var/jb/Applications/TendiesManager.app/AppIcon60x60@3x.png"
+mode = "0644"
+
+[[files]]
+source = "packaging/com.notoriousnick04.tendiesd.plist"
+destination = "/var/jb/Library/LaunchDaemons/com.notoriousnick04.tendiesd.plist"
+mode = "0644"
+
+[[scripts]]
+phase = "postinst"
+source = "packaging/postinst"
+
+[[scripts]]
+phase = "prerm"
+source = "packaging/prerm"

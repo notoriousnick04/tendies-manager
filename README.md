@@ -84,14 +84,15 @@ The bundle is uploaded to paste.rs (dpaste fallback). The app persists the repor
 
 ## Build and release
 
-Requires clang with `ld64.lld`, `dpkg-deb`, an iPhoneOS SDK, and `ldid`.
+Builds and releases are owned by the shared [`ios-kit`](https://github.com/notoriousnick04/ios-kit) CLI; this repository only declares its targets in `ios-kit.toml`.
 
 ```bash
-./scripts/build.sh   # -> build/pkg/com.notoriousnick04.tendiesmanager_<version>_iphoneos-arm64.deb
-./scripts/release.sh # builds, tags v<version>, and publishes the .deb to GitHub Releases
+ios-kit build                  # -> build/pkg/com.notoriousnick04.tendiesmanager_<version>_iphoneos-arm64.deb
+ios-kit release --dry-run      # preview tag/push/publish commands
+ios-kit release                # builds, tags v<version>, pushes, and publishes the .deb
 ```
 
-The version is read from `VERSION`. Toolchain expectations: `.toolchain/iPhoneOS16.5.sdk`, `.toolchain/ldid`, and `.toolchain/ld64.lld` (override with `IOS_SDK`, `LDID`, `LD64_LLD`). The bundled `ld64.lld` is LLVM 23.1.7 with arm64e authenticated-pointer chained-fixup support backported; stock LLVM 23 `ld64.lld` rejects `ARM64_RELOC_AUTHENTICATED_POINTER` and crashes on ICF auth relocs. `tendiesd` links `libsqlite3` from the SDK for the diagnostic snapshot.
+Install the kit once with `ios-kit`'s `./install.sh` and place the iPhoneOS SDK, `ldid`, and `ld64.lld` (LLVM 23.1.7 with arm64e authenticated-pointer chained-fixup support backported) in `~/.local/share/ios-kit/toolchain`. The version is read from `VERSION`; package metadata lives in `packaging/control`. `tendiesd` links `libsqlite3` from the SDK for the diagnostic snapshot.
 
 The Sileo source (`notoriousnick04/sileo-repo`) automatically picks up the newest GitHub Release `.deb` from this repository. Create a release whenever a new version is ready; the source index refreshes on its schedule or can be updated manually.
 
@@ -102,7 +103,8 @@ Sources/daemon/     tendiesd: TMStore (logic), TMServer (socket), TMZip (miniz),
 Sources/app/        UIKit app: AppDelegate, TMWallpapersViewController, TMClient, TMDiagnosticsReporter
 Resources/          Info.plist + generated app icons
 packaging/          control, postinst, prerm, launchd plist, entitlements
-scripts/            build.sh, release.sh, gen_icon.py
+ios-kit.toml        build and staging manifest for the shared ios-kit CLI
+scripts/            gen_icon.py
 tools/tendies-lab/  offline CAML analysis and lab tooling
 VERSION             package version (single source)
 ```
