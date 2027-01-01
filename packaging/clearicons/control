@@ -2,7 +2,7 @@ Package: com.killywilly.clearicons
 Name: Clear Icons
 Version: @VERSION@
 Architecture: iphoneos-arm64
-Description: Re-renders SpringBoard icons with an iOS 26-style clear glass treatment on iOS 18. Hooks SBIconImageView to apply a frosted sheen, specular rim, and translucent phone icon opacity while keeping the glyph legible.
+Description: Re-renders SpringBoard icons with an iOS 26-style liquid glass treatment on iOS 18 (live backdrop blur, translucent icons, specular rim).
 Maintainer: killywilly <killywilly@users.noreply.github.com>
 Author: killywilly
 Section: Tweaks

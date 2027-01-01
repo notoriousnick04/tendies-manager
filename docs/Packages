@@ -17,18 +17,18 @@ SHA512: 7efe67c15679c0b2e6e7743a8223ceadbb3b614f8058f7f0be26d3d9fab2e6f53b2ca177
 
 Package: com.killywilly.clearicons
 Name: Clear Icons
-Version: 1.1.5
+Version: 1.1.6
 Architecture: iphoneos-arm64
 Description: Re-renders SpringBoard icons with an iOS 26-style liquid glass treatment on iOS 18 (live backdrop blur, translucent icons, specular rim).
 Maintainer: killywilly <killywilly@users.noreply.github.com>
 Author: killywilly
 Section: Tweaks
 Depends: firmware (>= 16.0), ellekit
-Installed-Size: 264
-Filename: debs/com.killywilly.clearicons_1.1.5_iphoneos-arm64.deb
-Size: 27884
-MD5sum: 15507a1eda883106b2d331d1603ef72b
-SHA1: 50d9691f2edc0358beec8abb91fd010619f68835
-SHA256: 99a75988a0aadf5accb0f103aa26c751d67cca7efbab8ba4f1550e43cf1ded11
-SHA512: 9a8644b0fa80b7ccb4774347b7209622640735a6f76c5ef8232d0d77d1973c78dac724b7d78389685ea66a71475b45a4ccca541098c4e963a1a794e1da4a8f06
+Installed-Size: 212
+Filename: debs/com.killywilly.clearicons_1.1.6_iphoneos-arm64.deb
+Size: 22748
+MD5sum: 5d8605dff033fd97068d8d5ad072b622
+SHA1: 0bdd87186334dea74167a938a1f9dbb8c303ca59
+SHA256: 7167e014134270a47e2446062f40acc17952d6e8e0053c9157a336d821810865
+SHA512: 5a96b57103c777b1e7b912f45e320fabdc658958f33ccec9f7b7f7b4a5babab9143b981d58ba9ec0dbd719e4052a3982ad654cb0de04da11edc79aac8de64b41
 

@@ -22,13 +22,9 @@ static NSString *const kPrefsChangedDarwin = @"com.killywilly.clearicons.changed
 
 static const void *kOrigImageKey = &kOrigImageKey;
 static const void *kProcessedKey = &kProcessedKey;
-static const void *kGlassViewKey = &kGlassViewKey;
+static const void *kGlassLayerKey = &kGlassLayerKey;
 static const void *kGlassOverlayKey = &kGlassOverlayKey;
 static const void *kGlassStyleKey = &kGlassStyleKey;
-static const void *kMiniOrigKey = &kMiniOrigKey;
-static const void *kMiniOutKey = &kMiniOutKey;
-static const void *kMiniSigKey = &kMiniSigKey;
-static const void *kMiniPendingKey = &kMiniPendingKey;
 
 static BOOL gEnabled = YES;
 static NSInteger gStyle = 0;
@@ -39,6 +35,7 @@ static NSHashTable *gIconViews = nil;
 static CIContext *gCIContext = nil;
 static CGColorSpaceRef gColorSpace = NULL;
 static int gNotifyToken = 0;
+static NSMutableDictionary *gOverlayCache = nil;
 
 static void (*orig_setDisplayedImage)(id, SEL, UIImage *);
 static void (*orig_updateImageContents)(id, SEL, UIImage *, id, BOOL, BOOL);
@@ -46,9 +43,6 @@ static void (*orig_traitChange)(id, SEL, UITraitCollection *);
 static void (*orig_layoutSubviews)(id, SEL);
 static void (*orig_folderLayoutSubviews)(id, SEL);
 static void (*orig_didMoveToSuperview)(id, SEL);
-static void (*orig_configureGridMiniLayer)(id, SEL, id);
-static void (*orig_fulfillGridLayer)(id, SEL, id);
-static void (*orig_folderCacheUpdate)(id, SEL, id, id, id);
 static id (*orig_cacheImageForPage)(id, SEL, NSUInteger, id, id);
 
 static void CILog(NSString *fmt, ...) {
@@ -192,12 +186,142 @@ static CGImageRef CreateClearCGImage(CGImageRef cg, NSInteger style, CGFloat alp
 	return clear;
 }
 
+static void DrawGlassOverlay(CGContextRef ctx, CGRect rect, CGFloat radius,
+                             NSInteger style, CGFloat scale) {
+	CGFloat w = rect.size.width;
+	CGFloat h = rect.size.height;
+	CGFloat minSide = MIN(w, h);
+	if (minSide <= 0.0 || scale <= 0.0) return;
+	CGContextSaveGState(ctx);
+	UIBezierPath *clip = [UIBezierPath bezierPathWithRoundedRect:rect cornerRadius:radius];
+	CGContextAddPath(ctx, clip.CGPath);
+	CGContextClip(ctx);
+
+	CGFloat bloomStartX = w * 0.28;
+	CGFloat bloomStartY = h * 0.24;
+	CGFloat bloomEndX = w * 0.86;
+	CGFloat bloomEndY = h * 0.82;
+	CGFloat bx = bloomEndX - bloomStartX;
+	CGFloat by = bloomEndY - bloomStartY;
+	CGFloat bloomRadius = sqrt(bx * bx + by * by);
+	CGFloat bloomA = style == 1 ? 0.16 : 0.30;
+	CGFloat bloomColors[8] = {1, 1, 1, bloomA, 1, 1, 1, 0.0};
+	CGFloat locs[2] = {0.0, 1.0};
+	CGGradientRef bloom = CGGradientCreateWithColorComponents(gColorSpace, bloomColors, locs, 2);
+	if (bloom) {
+		CGContextDrawRadialGradient(ctx, bloom,
+		                            CGPointMake(bloomStartX, bloomStartY), 0.0,
+		                            CGPointMake(bloomEndX, bloomEndY), bloomRadius,
+		                            (CGGradientDrawingOptions)(kCGGradientDrawsBeforeStartLocation |
+		                                                        kCGGradientDrawsAfterEndLocation));
+		CGGradientRelease(bloom);
+	}
+
+	if (style != 1) {
+		CGFloat sheenEnd = h * 0.46;
+		CGFloat sheenColors[8] = {1, 1, 1, 0.22, 1, 1, 1, 0.0};
+		CGGradientRef sheen = CGGradientCreateWithColorComponents(gColorSpace, sheenColors, locs, 2);
+		if (sheen) {
+			CGContextDrawLinearGradient(ctx, sheen,
+			                            CGPointMake(0.0, 0.0),
+			                            CGPointMake(0.0, sheenEnd),
+			                            (CGGradientDrawingOptions)(kCGGradientDrawsBeforeStartLocation |
+			                                                        kCGGradientDrawsAfterEndLocation));
+			CGGradientRelease(sheen);
+		}
+	}
+
+	CGFloat minSidePt = minSide / scale;
+	CGFloat line = MAX(1.0, minSidePt * 0.015) * scale;
+	CGFloat inset = line * 0.5 + minSidePt * 0.008 * scale;
+	UIBezierPath *rim = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(rect, inset, inset)
+	                                              cornerRadius:MAX(0.0, radius - inset)];
+	CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:1.0
+	                                                         alpha:(style == 1 ? 0.36 : 0.60)].CGColor);
+	CGContextSetLineWidth(ctx, line);
+	CGContextAddPath(ctx, rim.CGPath);
+	CGContextStrokePath(ctx);
+
+	CGFloat iInset = inset + line * 1.25;
+	UIBezierPath *inner = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(rect, iInset, iInset)
+	                                                  cornerRadius:MAX(0.0, radius - iInset)];
+	CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithWhite:0.0
+	                                                         alpha:(style == 1 ? 0.28 : 0.14)].CGColor);
+	CGContextSetLineWidth(ctx, MAX(1.0, line * 0.65));
+	CGContextAddPath(ctx, inner.CGPath);
+	CGContextStrokePath(ctx);
+	CGContextRestoreGState(ctx);
+}
+
+static UIImage *GlassOverlayImage(NSUInteger pw, NSUInteger ph, CGFloat radius,
+                                  NSInteger style, CGFloat scale) {
+	NSString *key = [NSString stringWithFormat:@"ov-%ld-%lux%lu-%.2f-%.2f",
+	                 (long)style, (unsigned long)pw, (unsigned long)ph, radius, scale];
+	@synchronized (gOverlayCache) {
+		UIImage *cached = gOverlayCache[key];
+		if (cached) return cached;
+	}
+	if (!gColorSpace) {
+		gColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+		if (!gColorSpace) return nil;
+	}
+	CGContextRef ctx = CGBitmapContextCreate(NULL, pw, ph, 8, 0, gColorSpace,
+	                                         kCGImageAlphaPremultipliedLast);
+	if (!ctx) return nil;
+	CGRect rect = CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph);
+	CGContextTranslateCTM(ctx, 0.0, (CGFloat)ph);
+	CGContextScaleCTM(ctx, 1.0, -1.0);
+	DrawGlassOverlay(ctx, rect, radius, style, scale);
+	CGImageRef cg = CGBitmapContextCreateImage(ctx);
+	CGContextRelease(ctx);
+	if (!cg) return nil;
+	UIImage *img = [UIImage imageWithCGImage:cg scale:scale orientation:UIImageOrientationUp];
+	CGImageRelease(cg);
+	@synchronized (gOverlayCache) {
+		if (gOverlayCache.count > 32) [gOverlayCache removeAllObjects];
+		gOverlayCache[key] = img;
+	}
+	return img;
+}
+
 static UIImage *RenderClearIcon(UIImage *src, NSInteger style, CGFloat alpha) {
 	if (!src) return nil;
 	CGImageRef clear = CreateClearCGImage(src.CGImage, style, alpha);
 	if (!clear) return nil;
-	UIImage *result = [UIImage imageWithCGImage:clear scale:src.scale orientation:UIImageOrientationUp];
+	size_t w = CGImageGetWidth(clear);
+	size_t h = CGImageGetHeight(clear);
+	if (!gColorSpace) {
+		gColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+		if (!gColorSpace) {
+			CGImageRelease(clear);
+			return nil;
+		}
+	}
+	CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, gColorSpace,
+	                                         kCGImageAlphaPremultipliedLast);
+	if (!ctx) {
+		CGImageRelease(clear);
+		return nil;
+	}
+	CGRect rect = CGRectMake(0, 0, (CGFloat)w, (CGFloat)h);
+	CGContextDrawImage(ctx, rect, clear);
 	CGImageRelease(clear);
+
+	CGContextSaveGState(ctx);
+	// Match CALayer's top-left coordinate space for the glass bloom, sheen, and rim.
+	CGContextTranslateCTM(ctx, 0.0, (CGFloat)h);
+	CGContextScaleCTM(ctx, 1.0, -1.0);
+	CGFloat minSide = MIN((CGFloat)w, (CGFloat)h);
+	CGFloat radius = minSide * 0.2237;
+	CGFloat scale = src.scale > 0.0 ? src.scale : 1.0;
+	DrawGlassOverlay(ctx, rect, radius, style, scale);
+	CGContextRestoreGState(ctx);
+
+	CGImageRef baked = CGBitmapContextCreateImage(ctx);
+	CGContextRelease(ctx);
+	if (!baked) return nil;
+	UIImage *result = [UIImage imageWithCGImage:baked scale:src.scale orientation:UIImageOrientationUp];
+	CGImageRelease(baked);
 	return result;
 }
 
@@ -240,11 +364,6 @@ static CGFloat CornerRadiusOf(UIView *view) {
 	return fallback;
 }
 
-static UIBlurEffectStyle BlurStyleFor(NSInteger style) {
-	return style == 1 ? UIBlurEffectStyleSystemUltraThinMaterialDark
-	                  : UIBlurEffectStyleSystemUltraThinMaterialLight;
-}
-
 static id CACreateFilter(NSString *name) {
 	Class cls = NSClassFromString(@"CAFilter");
 	if (!cls) return nil;
@@ -255,16 +374,13 @@ static id CACreateFilter(NSString *name) {
 	return fn((id)cls, sel, name);
 }
 
-static void InstallGlassBackground(UIView *glass, NSInteger style, CGFloat minSide) {
-	for (CALayer *old in [glass.layer.sublayers copy]) {
-		[old removeFromSuperlayer];
-	}
+static CALayer *CreateGlassLayer(NSInteger style, CGFloat minSide) {
 	Class backdropClass = NSClassFromString(@"CABackdropLayer");
+	CALayer *layer = backdropClass ? [(CALayer *)[(id)backdropClass alloc] init] : [CALayer layer];
+	layer.name = @"clearicons.backdrop";
+	layer.masksToBounds = YES;
+	layer.cornerCurve = kCACornerCurveContinuous;
 	if (backdropClass) {
-		CALayer *backdrop = [(CALayer *)[(id)backdropClass alloc] init];
-		backdrop.frame = glass.bounds;
-		backdrop.name = @"clearicons.backdrop";
-		backdrop.masksToBounds = YES;
 		NSMutableArray *filters = [NSMutableArray array];
 		id blur = CACreateFilter(@"gaussianBlur");
 		if (blur) {
@@ -276,21 +392,16 @@ static void InstallGlassBackground(UIView *glass, NSInteger style, CGFloat minSi
 			[sat setValue:@(style == 1 ? 1.35 : 1.55) forKey:@"inputAmount"];
 			[filters addObject:sat];
 		}
-		if (filters.count > 0) backdrop.filters = filters;
-		[glass.layer addSublayer:backdrop];
-		glass.backgroundColor = style == 1
-			? [UIColor colorWithWhite:0.0 alpha:0.18]
-			: [UIColor colorWithWhite:1.0 alpha:0.10];
-		return;
+		if (filters.count > 0) layer.filters = filters;
+		layer.backgroundColor = style == 1
+			? [UIColor colorWithWhite:0.0 alpha:0.18].CGColor
+			: [UIColor colorWithWhite:1.0 alpha:0.10].CGColor;
+	} else {
+		layer.backgroundColor = style == 1
+			? [UIColor colorWithWhite:0.0 alpha:0.42].CGColor
+			: [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
 	}
-	UIVisualEffectView *fallback =
-		[[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:BlurStyleFor(style)]];
-	fallback.userInteractionEnabled = NO;
-	fallback.opaque = NO;
-	fallback.backgroundColor = [UIColor clearColor];
-	fallback.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-	fallback.frame = glass.bounds;
-	[glass addSubview:fallback];
+	return layer;
 }
 
 static BOOL IsFolderIconView(id view) {
@@ -309,20 +420,11 @@ static void SetFolderMaterialHidden(UIView *view, BOOL hidden) {
 }
 
 static void HideGlass(UIView *view) {
-	UIView *glass = objc_getAssociatedObject(view, kGlassViewKey);
-	if ([glass isKindOfClass:[UIView class]]) glass.hidden = YES;
+	CALayer *glass = objc_getAssociatedObject(view, kGlassLayerKey);
+	if ([glass isKindOfClass:[CALayer class]]) glass.hidden = YES;
 	CALayer *overlay = objc_getAssociatedObject(view, kGlassOverlayKey);
-	overlay.hidden = YES;
+	if ([overlay isKindOfClass:[CALayer class]]) overlay.hidden = YES;
 	SetFolderMaterialHidden(view, NO);
-}
-
-static CALayer *BadgeLayerForView(UIView *view) {
-	for (UIView *sub in view.subviews) {
-		if ([NSStringFromClass([sub class]) containsString:@"Badge"]) return sub.layer;
-		CALayer *nested = BadgeLayerForView(sub);
-		if (nested) return nested;
-	}
-	return nil;
 }
 
 static BOOL FolderContentPresent(UIView *view) {
@@ -333,6 +435,15 @@ static BOOL FolderContentPresent(UIView *view) {
 		if (FolderContentPresent(sub)) return YES;
 	}
 	return NO;
+}
+
+static CALayer *BadgeLayerForView(UIView *view) {
+	for (UIView *sub in view.subviews) {
+		if ([NSStringFromClass([sub class]) containsString:@"Badge"]) return sub.layer;
+		CALayer *nested = BadgeLayerForView(sub);
+		if (nested) return nested;
+	}
+	return nil;
 }
 
 static void EnsureGlass(UIView *view, NSInteger style, BOOL visible) {
@@ -351,169 +462,92 @@ static void EnsureGlass(UIView *view, NSInteger style, BOOL visible) {
 	}
 
 	if (IsFolderIconView(view) && FolderContentPresent(view)) {
-		UIView *existingGlass = objc_getAssociatedObject(view, kGlassViewKey);
-		if ([existingGlass isKindOfClass:[UIView class]]) existingGlass.hidden = YES;
+		CALayer *existing = objc_getAssociatedObject(view, kGlassLayerKey);
+		if ([existing isKindOfClass:[CALayer class]]) existing.hidden = YES;
 		CALayer *existingOverlay = objc_getAssociatedObject(view, kGlassOverlayKey);
-		existingOverlay.hidden = YES;
+		if ([existingOverlay isKindOfClass:[CALayer class]]) existingOverlay.hidden = YES;
 		return;
 	}
 
-	UIView *glass = objc_getAssociatedObject(view, kGlassViewKey);
+	CALayer *glass = objc_getAssociatedObject(view, kGlassLayerKey);
 	if (!glass) {
-		glass = [[UIView alloc] initWithFrame:view.bounds];
-		glass.userInteractionEnabled = NO;
-		glass.opaque = NO;
-		glass.backgroundColor = [UIColor clearColor];
-		glass.clipsToBounds = YES;
-		glass.translatesAutoresizingMaskIntoConstraints = NO;
-		glass.layer.cornerCurve = kCACornerCurveContinuous;
-		glass.layer.masksToBounds = YES;
-		[host insertSubview:glass belowSubview:view];
-		[NSLayoutConstraint activateConstraints:@[
-			[glass.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
-			[glass.trailingAnchor constraintEqualToAnchor:view.trailingAnchor],
-			[glass.topAnchor constraintEqualToAnchor:view.topAnchor],
-			[glass.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
-		]];
-		InstallGlassBackground(glass, style, minSide);
-		objc_setAssociatedObject(view, kGlassViewKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		glass = CreateGlassLayer(style, minSide);
+		objc_setAssociatedObject(view, kGlassLayerKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		objc_setAssociatedObject(view, kGlassStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		[gIconViews addObject:view];
 	} else {
 		NSNumber *prevStyle = objc_getAssociatedObject(view, kGlassStyleKey);
 		if (prevStyle.integerValue != style) {
-			InstallGlassBackground(glass, style, minSide);
+			CALayer *replacement = CreateGlassLayer(style, minSide);
+			[glass removeFromSuperlayer];
+			glass = replacement;
+			objc_setAssociatedObject(view, kGlassLayerKey, glass, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 			objc_setAssociatedObject(view, kGlassStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		}
-		if (glass.superview != host) {
-			[glass removeFromSuperview];
-			glass.translatesAutoresizingMaskIntoConstraints = NO;
-			[host insertSubview:glass belowSubview:view];
-			[NSLayoutConstraint activateConstraints:@[
-				[glass.leadingAnchor constraintEqualToAnchor:view.leadingAnchor],
-				[glass.trailingAnchor constraintEqualToAnchor:view.trailingAnchor],
-				[glass.topAnchor constraintEqualToAnchor:view.topAnchor],
-				[glass.bottomAnchor constraintEqualToAnchor:view.bottomAnchor],
-			]];
+	}
+
+	CALayer *hostLayer = host.layer;
+	if (glass.superlayer != hostLayer) {
+		[glass removeFromSuperlayer];
+		[hostLayer insertSublayer:glass below:view.layer];
+	} else {
+		NSArray *subs = hostLayer.sublayers;
+		NSUInteger gi = [subs indexOfObjectIdenticalTo:glass];
+		NSUInteger vi = [subs indexOfObjectIdenticalTo:view.layer];
+		if (gi != NSNotFound && vi != NSNotFound && gi > vi) {
+			[glass removeFromSuperlayer];
+			[hostLayer insertSublayer:glass below:view.layer];
 		}
 	}
 
-	CALayer *overlay = objc_getAssociatedObject(view, kGlassOverlayKey);
-	if (!overlay) {
-		overlay = [CALayer layer];
-		overlay.cornerCurve = kCACornerCurveContinuous;
-		overlay.masksToBounds = YES;
-		overlay.name = @"clearicons.glassOverlay";
-
-		CAGradientLayer *bloom = [CAGradientLayer layer];
-		bloom.name = @"clearicons.bloom";
-		bloom.type = kCAGradientLayerRadial;
-		bloom.startPoint = CGPointMake(0.28, 0.24);
-		bloom.endPoint = CGPointMake(0.86, 0.82);
-		bloom.locations = @[@0.0, @1.0];
-		[overlay addSublayer:bloom];
-
-		CAGradientLayer *sheen = [CAGradientLayer layer];
-		sheen.name = @"clearicons.sheen";
-		sheen.startPoint = CGPointMake(0.5, 0.0);
-		sheen.endPoint = CGPointMake(0.5, 1.0);
-		sheen.locations = @[@0.0, @1.0];
-		[overlay addSublayer:sheen];
-
-		CAShapeLayer *rim = [CAShapeLayer layer];
-		rim.name = @"clearicons.rim";
-		rim.fillColor = [UIColor clearColor].CGColor;
-		[overlay addSublayer:rim];
-
-		CAShapeLayer *inner = [CAShapeLayer layer];
-		inner.name = @"clearicons.inner";
-		inner.fillColor = [UIColor clearColor].CGColor;
-		[overlay addSublayer:inner];
-
-		objc_setAssociatedObject(view, kGlassOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if (!CGRectEqualToRect(glass.frame, view.frame)) {
+		glass.frame = view.frame;
 	}
-	{
-		CALayer *badge = BadgeLayerForView(view);
-		NSArray *subs = view.layer.sublayers;
-		NSUInteger oi = [subs indexOfObjectIdenticalTo:overlay];
-		NSUInteger bi = (badge && badge.superlayer == view.layer)
-			? [subs indexOfObjectIdenticalTo:badge] : NSNotFound;
-		BOOL ok;
-		if (bi != NSNotFound) {
-			ok = (oi != NSNotFound && oi == bi - 1);
-		} else {
-			ok = (oi != NSNotFound && oi == subs.count - 1);
-		}
-		if (!ok) {
-			[overlay removeFromSuperlayer];
-			if (bi != NSNotFound) [view.layer insertSublayer:overlay below:badge];
-			else [view.layer addSublayer:overlay];
-		}
+	CGFloat radius = CornerRadiusOf(view);
+	if (glass.cornerRadius != radius) {
+		glass.cornerRadius = radius;
 	}
+	if (glass.hidden == visible) glass.hidden = !visible;
+
 	if (IsFolderIconView(view)) {
 		SetFolderMaterialHidden(view, YES);
-	}
-
-	CGFloat radius = CornerRadiusOf(view);
-	glass.layer.cornerRadius = radius;
-	for (CALayer *sub in glass.layer.sublayers) {
-		if ([sub.name isEqualToString:@"clearicons.backdrop"]) sub.frame = glass.bounds;
-	}
-	glass.hidden = !visible;
-
-	overlay.frame = bounds;
-	overlay.cornerRadius = radius;
-	overlay.hidden = !visible;
-
-	CAGradientLayer *bloom = nil;
-	CAGradientLayer *sheen = nil;
-	CAShapeLayer *rim = nil;
-	CAShapeLayer *inner = nil;
-	for (CALayer *sub in overlay.sublayers) {
-		if ([sub isKindOfClass:[CAGradientLayer class]]) {
-			CAGradientLayer *g = (CAGradientLayer *)sub;
-			if ([g.name isEqualToString:@"clearicons.bloom"]) bloom = g;
-			else if ([g.name isEqualToString:@"clearicons.sheen"]) sheen = g;
-		} else if ([sub isKindOfClass:[CAShapeLayer class]]) {
-			CAShapeLayer *shape = (CAShapeLayer *)sub;
-			if ([shape.name isEqualToString:@"clearicons.rim"]) rim = shape;
-			else if ([shape.name isEqualToString:@"clearicons.inner"]) inner = shape;
+		CALayer *overlay = objc_getAssociatedObject(view, kGlassOverlayKey);
+		if (!overlay) {
+			overlay = [CALayer layer];
+			overlay.name = @"clearicons.folderOverlay";
+			overlay.masksToBounds = NO;
+			objc_setAssociatedObject(view, kGlassOverlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 		}
-	}
-
-	if (bloom) {
-		bloom.frame = bounds;
-		CGFloat a = style == 1 ? 0.16 : 0.30;
-		bloom.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:a].CGColor,
-		                 (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
-	}
-	if (sheen) {
-		sheen.frame = CGRectMake(0.0, 0.0, bounds.size.width, bounds.size.height * 0.46);
-		sheen.hidden = (style == 1);
-		sheen.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.22].CGColor,
-		                 (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
-	}
-
-	CGFloat line = MAX(1.0, minSide * 0.015);
-	CGFloat inset = line * 0.5 + minSide * 0.008;
-	if (rim) {
-		CGRect r = CGRectInset(bounds, inset, inset);
-		rim.frame = bounds;
-		rim.path = [UIBezierPath bezierPathWithRoundedRect:r
-		                                      cornerRadius:MAX(0.0, radius - inset)].CGPath;
-		rim.lineWidth = line;
-		rim.strokeColor = [UIColor colorWithWhite:1.0
-		                                    alpha:(style == 1 ? 0.36 : 0.60)].CGColor;
-	}
-	if (inner) {
-		CGFloat iInset = inset + line * 1.25;
-		CGRect r = CGRectInset(bounds, iInset, iInset);
-		inner.frame = bounds;
-		inner.path = [UIBezierPath bezierPathWithRoundedRect:r
-		                                        cornerRadius:MAX(0.0, radius - iInset)].CGPath;
-		inner.lineWidth = MAX(1.0, line * 0.65);
-		inner.strokeColor = [UIColor colorWithWhite:0.0
-		                                    alpha:(style == 1 ? 0.28 : 0.14)].CGColor;
+		CGFloat scale = [UIScreen mainScreen].scale;
+		if (scale <= 0.0) scale = 2.0;
+		NSUInteger pw = (NSUInteger)llround(bounds.size.width * scale);
+		NSUInteger ph = (NSUInteger)llround(bounds.size.height * scale);
+		UIImage *ovImg = GlassOverlayImage(pw, ph, radius * scale, style, scale);
+		if (ovImg) {
+			if (overlay.contents != (__bridge id)ovImg.CGImage) {
+				overlay.contents = (__bridge id)ovImg.CGImage;
+			}
+			overlay.contentsScale = scale;
+			if (!CGRectEqualToRect(overlay.frame, bounds)) overlay.frame = bounds;
+			if (overlay.hidden != !visible) overlay.hidden = !visible;
+			CALayer *viewLayer = view.layer;
+			CALayer *badge = BadgeLayerForView(view);
+			NSArray *subs = viewLayer.sublayers;
+			NSUInteger oi = [subs indexOfObjectIdenticalTo:overlay];
+			NSUInteger bi = (badge && badge.superlayer == viewLayer)
+				? [subs indexOfObjectIdenticalTo:badge] : NSNotFound;
+			BOOL ok;
+			if (bi != NSNotFound) {
+				ok = (oi != NSNotFound && oi == bi - 1);
+			} else {
+				ok = (oi != NSNotFound && oi == subs.count - 1);
+			}
+			if (!ok) {
+				[overlay removeFromSuperlayer];
+				if (bi != NSNotFound) [viewLayer insertSublayer:overlay below:badge];
+				else [viewLayer addSublayer:overlay];
+			}
+		}
 	}
 }
 
@@ -672,80 +706,6 @@ static CGImageRef CreateMiniClearCGImage(CGImageRef cg, NSInteger style, CGFloat
 	return out;
 }
 
-static NSArray *FolderMiniLayers(id folderView) {
-	SEL sel = sel_registerName("currentPageIconLayers");
-	if (![folderView respondsToSelector:sel]) return nil;
-	IMP imp = [folderView methodForSelector:sel];
-	id (*fn)(id, SEL) = (id (*)(id, SEL))imp;
-	id result = fn(folderView, sel);
-	return [result isKindOfClass:[NSArray class]] ? (NSArray *)result : nil;
-}
-
-static void ApplyMiniLayerGlass(CALayer *layer, NSInteger style) {
-	if (!layer) return;
-	CGImageRef current = (__bridge CGImageRef)layer.contents;
-	if (!current || CFGetTypeID(current) != CGImageGetTypeID()) return;
-
-	UIImage *origHolder = objc_getAssociatedObject(layer, kMiniOrigKey);
-	UIImage *outHolder = objc_getAssociatedObject(layer, kMiniOutKey);
-	if (!origHolder || (outHolder && current != outHolder.CGImage)) {
-		origHolder = [UIImage imageWithCGImage:current];
-		objc_setAssociatedObject(layer, kMiniOrigKey, origHolder, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		objc_setAssociatedObject(layer, kMiniOutKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		objc_setAssociatedObject(layer, kMiniSigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		outHolder = nil;
-	}
-
-	NSString *sig = [NSString stringWithFormat:@"%ld-%.3f", (long)style, gAlpha];
-	NSString *prev = objc_getAssociatedObject(layer, kMiniSigKey);
-	if (outHolder && [prev isEqualToString:sig]) {
-		if (current != outHolder.CGImage) layer.contents = (__bridge id)outHolder.CGImage;
-		return;
-	}
-
-	CGImageRef processed = CreateMiniClearCGImage(origHolder.CGImage, style, gAlpha);
-	if (!processed) return;
-	UIImage *newOut = [UIImage imageWithCGImage:processed];
-	CGImageRelease(processed);
-	objc_setAssociatedObject(layer, kMiniOutKey, newOut, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	objc_setAssociatedObject(layer, kMiniSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	layer.contents = (__bridge id)newOut.CGImage;
-}
-
-static void RestoreMiniLayerGlass(CALayer *layer) {
-	if (!layer) return;
-	UIImage *origHolder = objc_getAssociatedObject(layer, kMiniOrigKey);
-	if (origHolder && (__bridge CGImageRef)layer.contents != origHolder.CGImage) {
-		layer.contents = (__bridge id)origHolder.CGImage;
-	}
-	objc_setAssociatedObject(layer, kMiniOutKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	objc_setAssociatedObject(layer, kMiniSigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-static void ApplyMiniGlassToFolder(id folderView, NSInteger style) {
-	NSArray *layers = FolderMiniLayers(folderView);
-	for (CALayer *layer in layers) ApplyMiniLayerGlass(layer, style);
-}
-
-static void RestoreMiniGlassFromFolder(id folderView) {
-	NSArray *layers = FolderMiniLayers(folderView);
-	for (CALayer *layer in layers) RestoreMiniLayerGlass(layer);
-}
-
-static void ScheduleMiniGlassRefresh(id folderView) {
-	if (objc_getAssociatedObject(folderView, kMiniPendingKey)) return;
-	objc_setAssociatedObject(folderView, kMiniPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-	__weak id weakSelf = folderView;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-	               dispatch_get_main_queue(), ^{
-		id strong = weakSelf;
-		if (!strong) return;
-		objc_setAssociatedObject(strong, kMiniPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-		if (!gEnabled) return;
-		ApplyMiniGlassToFolder(strong, ResolveStyle([(UIView *)strong traitCollection]));
-	});
-}
-
 static void ApplyToView(id view, UIImage *image, void (*orig)(id, SEL, UIImage *), SEL sel) {
 	if (!orig) return;
 	if (!gEnabled) {
@@ -823,29 +783,9 @@ static void hooked_folderLayoutSubviews(id self, SEL _cmd) {
 	orig_folderLayoutSubviews(self, _cmd);
 	if (!gEnabled) {
 		HideGlass(self);
-		RestoreMiniGlassFromFolder(self);
 		return;
 	}
-	NSInteger style = ResolveStyle([(UIView *)self traitCollection]);
-	EnsureGlass(self, style, YES);
-	ApplyMiniGlassToFolder(self, style);
-	ScheduleMiniGlassRefresh(self);
-}
-
-static void hooked_configureGridMiniLayer(id self, SEL _cmd, id layer) {
-	orig_configureGridMiniLayer(self, _cmd, layer);
-	if (!gEnabled) return;
-	NSInteger style = ResolveStyle([(UIView *)self traitCollection]);
-	if ([layer isKindOfClass:[CALayer class]]) ApplyMiniLayerGlass((CALayer *)layer, style);
-	ApplyMiniGlassToFolder(self, style);
-}
-
-static void hooked_fulfillGridLayer(id self, SEL _cmd, id element) {
-	orig_fulfillGridLayer(self, _cmd, element);
-	if (!gEnabled) return;
-	NSInteger style = ResolveStyle([(UIView *)self traitCollection]);
-	if ([element isKindOfClass:[CALayer class]]) ApplyMiniLayerGlass((CALayer *)element, style);
-	ApplyMiniGlassToFolder(self, style);
+	EnsureGlass(self, ResolveStyle([(UIView *)self traitCollection]), YES);
 }
 
 static id hooked_cacheImageForPage(id self, SEL _cmd, NSUInteger index, id folderIcon, id appearance) {
@@ -861,13 +801,6 @@ static id hooked_cacheImageForPage(id self, SEL _cmd, NSUInteger index, id folde
 	return r;
 }
 
-static void hooked_folderCacheUpdate(id self, SEL _cmd, id cache, id folderIcon, id appearance) {
-	orig_folderCacheUpdate(self, _cmd, cache, folderIcon, appearance);
-	if (!gEnabled) return;
-	ApplyMiniGlassToFolder(self, ResolveStyle([(UIView *)self traitCollection]));
-}
-
-
 static void hooked_didMoveToSuperview(id self, SEL _cmd) {
 	orig_didMoveToSuperview(self, _cmd);
 	if (!gEnabled) return;
@@ -880,22 +813,15 @@ static void ReapplyAllIcons(void) {
 	for (UIView *view in gIconViews.allObjects) {
 		UIImage *orig = objc_getAssociatedObject(view, kOrigImageKey);
 		NSInteger style = ResolveStyle(view.traitCollection);
-		BOOL isFolder = IsFolderIconView(view);
 		if (gEnabled) {
 			EnsureGlass(view, style, YES);
-			if (isFolder) {
-				ApplyMiniGlassToFolder(view, style);
-			} else if (orig) {
+			if (orig && orig_setDisplayedImage) {
 				UIImage *processed = ClearVariantImage(orig, style, gAlpha);
-				if (processed && orig_setDisplayedImage) {
-					orig_setDisplayedImage(view, @selector(setDisplayedImage:), processed);
-				}
+				if (processed) orig_setDisplayedImage(view, @selector(setDisplayedImage:), processed);
 			}
 		} else {
 			HideGlass(view);
-			if (isFolder) {
-				RestoreMiniGlassFromFolder(view);
-			} else if (orig && orig_setDisplayedImage) {
+			if (orig && orig_setDisplayedImage) {
 				orig_setDisplayedImage(view, @selector(setDisplayedImage:), orig);
 			}
 		}
@@ -905,6 +831,7 @@ static void ReapplyAllIcons(void) {
 __attribute__((constructor)) static void ClearIconsInit(void) {
 	@autoreleasepool {
 		gCache = [NSMapTable weakToStrongObjectsMapTable];
+		gOverlayCache = [NSMutableDictionary dictionary];
 		gIconViews = [NSHashTable weakObjectsHashTable];
 		gCIContext = [CIContext contextWithOptions:nil];
 		ReloadPrefs();
@@ -930,16 +857,6 @@ __attribute__((constructor)) static void ClearIconsInit(void) {
 			SwizzleInstanceMethod(folderImageView, @selector(layoutSubviews),
 			                      (IMP)hooked_folderLayoutSubviews,
 			                      (IMP *)&orig_folderLayoutSubviews);
-			SwizzleInstanceMethod(folderImageView, sel_registerName("configureGridMiniLayer:"),
-			                      (IMP)hooked_configureGridMiniLayer,
-			                      (IMP *)&orig_configureGridMiniLayer);
-			SwizzleInstanceMethod(folderImageView, sel_registerName("fulfillGridLayerForPageElement:"),
-			                      (IMP)hooked_fulfillGridLayer,
-			                      (IMP *)&orig_fulfillGridLayer);
-			SwizzleInstanceMethod(folderImageView,
-			                      sel_registerName("folderIconImageCache:didUpdateImagesForFolderIcon:imageAppearance:"),
-			                      (IMP)hooked_folderCacheUpdate,
-			                      (IMP *)&orig_folderCacheUpdate);
 		}
 
 		CILog(@"loaded SBIconImageView=%s setDisplayed=%s update=%s trait=%s layout=%s move=%s folderLayout=%s enabled=%d style=%ld alpha=%.2f",
